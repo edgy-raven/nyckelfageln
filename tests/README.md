@@ -16,6 +16,15 @@ rounds, kan and liability payments. Tests run on CPU with two numerical
 library threads.
 
 Keep inputs and expected results visible in each test. Use real calculations;
-avoid mock trainers, subprocess orchestration, whole-model exports and
-assertions that repeat internal call order. There is no separate workflow
-suite or custom runner.
+use focused lifecycle checks for stage handoff and cooperative-stop boundaries.
+Avoid assertions that merely repeat implementation details.
+
+Performance measurements are separate: [benchmarks](../benchmarks/README.md).
+
+Recorded sampling tests run actual record decoding and category predicates;
+only the external dataset reader is substituted. Scenarios cover natural/focus
+alternation, priority/shortages, South-4 decisions, legal improving calls,
+sparse-call replica tails, missing-focus failure and early prefetch shutdown.
+Schedule tests check checkpoint lineage, disjoint pass/stream seed ranges and
+failure preventing the next stage. The mirror test checks its analytic optimum
+and detached targets rather than implementation-specific helper structure.

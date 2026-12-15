@@ -15,7 +15,6 @@ struct Analysis {
 
 extern "C" {
 std::uint8_t nyanten_shanten(std::uint8_t const *);
-std::uint8_t nyanten_standard_shanten(std::uint8_t const *);
 std::uint32_t nyanten_families(std::uint8_t const *);
 std::uint32_t nyanten_yaku_shanten(std::uint8_t const *, std::uint8_t const *, unsigned);
 std::uint64_t nyanten_draw(std::uint8_t const *, unsigned);

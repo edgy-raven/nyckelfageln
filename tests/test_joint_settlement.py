@@ -4,7 +4,7 @@ import numpy
 import tensorflow as tf
 
 from log_dataset import scoring
-from model import joint_settlement, payment_scoring
+from model import joint_settlement, outcomes, payment_scoring
 from tests import settlement_reference
 
 
@@ -63,9 +63,7 @@ def test_joint_law_conserves_points_and_reconstructs_tsumo_bank_and_tie_order():
     # One winner receives a shared nondealer mangan: 4000/2000/2000.
     payment = numpy.zeros((4, 4, 4), numpy.int32)
     payment[1, [0, 2, 3], 1] = [4000, 2000, 2000]
-    classes = payment_scoring.payment_classes(payment)[
-        payment_scoring.PAYMENT_CELLS
-    ][:36]
+    classes = outcomes.payment_classes(payment)[outcomes.PAYMENT_CELLS][:36]
     row = numpy.flatnonzero(
         numpy.all(result["joint_classes"][0] == classes, -1)
     )[0]
@@ -151,9 +149,7 @@ def test_payment_likelihood_and_utility_differentiate_ron_settlements():
     payment[0, 1, 0] = 12000
     labels = {
         "payment": tf.constant(
-            payment_scoring.payment_classes(payment)[
-                payment_scoring.PAYMENT_CELLS
-            ][None],
+            outcomes.payment_classes(payment)[outcomes.PAYMENT_CELLS][None],
             tf.int32,
         ),
         "pot": public["pot"],
@@ -177,9 +173,7 @@ def test_payment_likelihood_and_utility_differentiate_ron_settlements():
         {
             **labels,
             "payment": tf.constant(
-                payment_scoring.payment_classes(payment)[
-                    payment_scoring.PAYMENT_CELLS
-                ][None],
+                outcomes.payment_classes(payment)[outcomes.PAYMENT_CELLS][None],
                 tf.int32,
             ),
         },
@@ -203,7 +197,7 @@ def test_pao_and_single_nagashi_train_the_same_law_as_ordinary_ron():
     points[2, 1, 1, 0] = 48000
     points[3, 2, :, 2] = [4000, 2000, 0, 2000]
     labels = joint_settlement.payment_labels(
-        points=points[:, payment_scoring.PAYMENT_CELLS],
+        points=points[:, outcomes.PAYMENT_CELLS],
         public=public,
         ending_kind=tf.constant([0, 1, 1, 4], tf.int8),
         ending_source=tf.constant([1, -1, -1, -1], tf.int8),
@@ -227,15 +221,7 @@ def test_pao_and_single_nagashi_train_the_same_law_as_ordinary_ron():
     numpy.testing.assert_allclose(
         terms["payment_nll"], expanded["payment_nll"], atol=1e-6
     )
-    numpy.testing.assert_allclose(
-        terms["nagashi_loss"], expanded["nagashi_loss"], atol=1e-6
-    )
-    assert numpy.all(
-        numpy.any(
-            tape.gradient(terms["nagashi_loss"], factors).numpy() != 0, axis=1
-        )
-    )
-    assert tape.gradient(terms["nagashi_loss"], pao) is None
+    assert set(terms) == {"payment_nll"}
 
 
 def test_policy_objective_adds_rank_bonuses_and_preserves_raw_st3():
@@ -253,17 +239,17 @@ def test_policy_objective_adds_rank_bonuses_and_preserves_raw_st3():
     )
     numpy.testing.assert_array_equal(st3, [140, 65, -10, -270])
     objective = joint_settlement.policy_objective(st3, probability)
-    numpy.testing.assert_allclose(objective, [2.4, 0.65, -0.1, -3.7], atol=1e-6)
+    numpy.testing.assert_allclose(objective, [1.9, 0.65, -0.1, -3.2], atol=1e-6)
     # A forecast mixes terminal utilities; neither normalization nor bonuses
     # may be applied to a hard predicted rank instead of the rank distribution.
     weight = tf.constant([0.1, 0.2, 0.3, 0.4])
     numpy.testing.assert_allclose(
         joint_settlement.policy_objective(tf.reduce_sum(weight * st3), weight),
-        -1.14,
+        -0.99,
         atol=1e-6,
     )
     numpy.testing.assert_allclose(
-        tf.reduce_sum(weight * objective), -1.14, atol=1e-6
+        tf.reduce_sum(weight * objective), -0.99, atol=1e-6
     )
 
 

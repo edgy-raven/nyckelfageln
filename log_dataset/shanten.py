@@ -1,18 +1,88 @@
 """Structural Mahjong distances and available improving continuations."""
 
+import ctypes
+import fcntl
+import functools
+import os
+import pathlib
+import subprocess
+
 import numpy
 
-from log_dataset import _native_collection
-
 BASE_IDS = numpy.array(list(range(34)) + [4, 13, 22, 0])
+NYANTEN = pathlib.Path(__file__).parent / "nyanten"
+LIBRARY = NYANTEN / ".native" / "analysis.so"
+
+
+@functools.lru_cache(maxsize=1)
+def native():
+    sources = sorted(NYANTEN.glob("*.cpp"))
+    latest = max(
+        path.stat().st_mtime_ns
+        for path in (pathlib.Path(__file__), *sources, *NYANTEN.rglob("*.hpp"))
+    )
+
+    def current():
+        return LIBRARY.is_file() and LIBRARY.stat().st_mtime_ns >= latest
+
+    if not current():
+        LIBRARY.parent.mkdir(exist_ok=True)
+        with (LIBRARY.parent / "build.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not current():
+                subprocess.run(
+                    [
+                        "c++",
+                        "-O3",
+                        "-DNDEBUG",
+                        "-std=c++17",
+                        "-shared",
+                        "-fPIC",
+                        "-I" + str(NYANTEN / "vendor"),
+                        *map(str, sources),
+                        "-o",
+                        str(LIBRARY.with_suffix(".tmp")),
+                    ],
+                    check=True,
+                )
+                os.replace(LIBRARY.with_suffix(".tmp"), LIBRARY)
+    dll = ctypes.CDLL(str(LIBRARY))
+    dll.nyanten_shanten.argtypes = [ctypes.c_char_p]
+    dll.nyanten_shanten.restype = ctypes.c_uint8
+    dll.nyanten_families.argtypes = [ctypes.c_char_p]
+    dll.nyanten_families.restype = ctypes.c_uint32
+    dll.nyanten_yaku_shanten.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    dll.nyanten_yaku_shanten.restype = ctypes.c_uint32
+    dll.nyanten_draw.argtypes = [ctypes.c_char_p, ctypes.c_uint]
+    dll.nyanten_draw.restype = ctypes.c_uint64
+    dll.nyanten_tenpai_paths.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_uint64,
+        ctypes.c_uint,
+        ctypes.c_uint,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.c_void_p,
+    ]
+    dll.nyanten_tenpai_paths.restype = ctypes.c_bool
+    return dll
 
 
 def calculate_families(counts):
-    return _native_collection.shanten_families(bytes(map(int, counts)))
+    values = native().nyanten_families(bytes(map(int, counts)))
+    return tuple(((values >> shift) & 255) - 1 for shift in (0, 8, 16))
 
 
 def calculate_shanten(counts, all_forms=True):
-    return _native_collection.shanten(bytes(map(int, counts)), bool(all_forms))
+    if all_forms:
+        return native().nyanten_shanten(bytes(map(int, counts))) - 1
+    return calculate_families(counts)[0]
 
 
 def calculate_yaku_shanten(counts, melds=()):
@@ -24,23 +94,23 @@ def calculate_yaku_shanten(counts, melds=()):
     Outside includes chanta, junchan, honroutou and chinroutou: every group
     and pair contains a terminal or honor. Closed seven pairs is included.
     """
-    return _native_collection.yaku_shanten(
+    values = native().nyanten_yaku_shanten(
         bytes(map(int, counts)),
         bytes(
             int(tile)
             for meld in melds
             for tile in (*meld, *([34] * (4 - len(meld))))
         ),
+        len(melds),
     )
+    return tuple(((values >> shift) & 255) - 1 for shift in (0, 8, 16))
 
 
 def improving(counts, unavailable=None, all_forms=True):
-    distance, mask = _native_collection.improving_tiles(
-        bytes(map(int, counts)), bool(all_forms)
-    )
-    tiles = [tile for tile in range(34) if mask & (1 << tile)]
+    value = native().nyanten_draw(bytes(map(int, counts)), int(all_forms))
+    tiles = [tile for tile in range(34) if value & (1 << tile)]
     unseen = 4 - numpy.asarray(counts if unavailable is None else unavailable)
-    return distance, tiles, int(unseen[tiles].sum())
+    return (value >> 34) - 1, tiles, int(unseen[tiles].sum())
 
 
 TILE_NAMES = tuple(
@@ -67,22 +137,29 @@ def is_red(tile):
 
 def tenpai_paths(counts, unavailable, tile_ids=None):
     """Copy-weighted shortest routes, or None if the search is incomplete."""
-    if int(numpy.sum(counts)) % 3 == 1:
-        mask = 1 << 34
-    else:
-        cuts = (
-            numpy.flatnonzero(counts)
-            if tile_ids is None
-            else numpy.unique(BASE_IDS[numpy.asarray(tile_ids, int)])
-        )
-        mask = sum(1 << int(cut) for cut in cuts)
-    routes = _native_collection.tenpai_routes(
-        bytes(map(int, counts)), bytes(map(int, unavailable)), mask
+    hands = numpy.empty((4096, 34), numpy.uint8)
+    weights = numpy.empty(4096, numpy.uint64)
+    size = ctypes.c_uint()
+    complete = native().nyanten_tenpai_paths(
+        bytes(map(int, counts)),
+        bytes(map(int, unavailable)),
+        (
+            1 << 34
+            if int(numpy.sum(counts)) % 3 == 1
+            else sum(
+                1 << int(cut)
+                for cut in (
+                    numpy.flatnonzero(counts)
+                    if tile_ids is None
+                    else numpy.unique(BASE_IDS[numpy.asarray(tile_ids, int)])
+                )
+            )
+        ),
+        3,
+        512,
+        hands.ctypes.data,
+        weights.ctypes.data,
+        len(hands),
+        ctypes.byref(size),
     )
-    if routes is None:
-        return None
-    hands, weights = routes
-    return (
-        numpy.frombuffer(hands, numpy.uint8).reshape(-1, 34).copy(),
-        numpy.asarray(weights, numpy.uint64),
-    )
+    return (hands[: size.value], weights[: size.value]) if complete else None

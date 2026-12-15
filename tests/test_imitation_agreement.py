@@ -1,4 +1,4 @@
-"""Agreement measures joint actions and call branches for both targets."""
+"""Human and Mortal agreement use each target's joint action and call branch."""
 
 import numpy
 import tensorflow as tf
@@ -30,7 +30,7 @@ def test_joint_decisions_branch_mass_and_teacher_conditional_cut():
             batch, log_policy, tf.constant([0, 0, 0]), tf.ones(3, tf.bool)
         ).numpy()
     )
-    reference = evaluate_imitation.summarize(
+    alternative = evaluate_imitation.summarize(
         evaluate_imitation.decision_totals(
             batch,
             log_policy,
@@ -42,12 +42,14 @@ def test_joint_decisions_branch_mass_and_teacher_conditional_cut():
     assert expert["all"]["matches"] == 3 and expert["all"]["errors"] == 0
     assert expert["response_policy"]["branch_top1"] == 0.5
     assert expert["response_policy"]["conditional_discard_top1"] is None
-    assert reference["all"]["top1"] == 1 / 3
-    assert reference["all"]["matches"] == 1 and reference["all"]["errors"] == 2
-    assert reference["all"]["supported_decisions"] == 2
-    numpy.testing.assert_allclose(
-        reference["all"]["supported_nll"], -numpy.log(0.35) / 2
+    assert alternative["all"]["top1"] == 1 / 3
+    assert (
+        alternative["all"]["matches"] == 1 and alternative["all"]["errors"] == 2
     )
-    assert reference["response_policy"]["branch_top1"] == 1
-    assert reference["response_policy"]["conditional_discard_top1"] == 1
-    assert reference["kan_action"]["top1"] is None
+    assert alternative["all"]["supported_decisions"] == 2
+    numpy.testing.assert_allclose(
+        alternative["all"]["supported_nll"], -numpy.log(0.35) / 2
+    )
+    assert alternative["response_policy"]["branch_top1"] == 1
+    assert alternative["response_policy"]["conditional_discard_top1"] == 1
+    assert alternative["kan_action"]["top1"] is None

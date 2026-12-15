@@ -31,7 +31,9 @@ def select(rows):
     for (_, dan), players in strata.items():
         players.sort(
             key=lambda player: hashlib.sha256(
-                f"{SAMPLING['seed']}:{player[0]['game_id']}:{player[1]}".encode()
+                (
+                    f"{SAMPLING['seed']}:{player[0]['game_id']}:{player[1]}"
+                ).encode()
             ).digest()
         )
         rate = SAMPLING["rates"][str(dan) if dan < 9 else "9+"]

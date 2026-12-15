@@ -65,31 +65,6 @@ inputs and record definitions must stay the same. Completed shards are checked
 against their metadata, and incomplete shards are rebuilt. A writer lock
 prevents two builds from using the same directory.
 
-## Prepare human root states
-
-Monte Carlo initialization requires saved simulator states beside its training
-records. After preparing the final dataset, including reference policy action labels, run:
-
-```sh
-python -m log_dataset.root_states \
-  --data /path/to/dataset/data \
-  --workers 16
-```
-
-This CPU preparation replays each retained training hand once through the
-feature producer and native simulator, verifies identical decision features,
-and saves resumable states in compressed SQLite shards. Runtime collection
-loads these states directly without opening or replaying source archives.
-Recorded opponent hands, furiten, pending actions, and public history are
-preserved; each continuation shuffles only the remaining wall. Sakigiri
-witnesses are prepared alongside the states using the current selector.
-
-The builder writes all retained training roots to `data/root-states/`.
-`complete.json` binds them to the dataset summary and feature schema.
-For a small pilot, build a sample corpus with `log_dataset --limit-games N`
-and prepare that corpus's root states. Completed shards are reused on restart.
-`status.json` reports progress. Worker count can change when resuming.
-
 ## Reference
 
 | Topic | Read |
@@ -97,3 +72,46 @@ and prepare that corpus's root states. Completed shards are reused on restart.
 | Sampling, labels and compatibility | [Record contract](RECORDS.md) |
 | Feature tensors and simulator interface | [Native engine](native_collection/README.md) |
 | Model prediction meanings | [Architecture](../model/ARCHITECTURE.md) |
+
+## Public RiichiLab bot replays
+
+To assign bot ranks and apply the same deterministic player-game sampling
+as Tenhou, create a separate ranked archive directory:
+
+```bash
+python -m log_dataset.riichilab_ranks \
+  --corpus /path/to/riichilab-source \
+  --output /path/to/riichilab-ranked/archives \
+  --ranks 580=8 3=9 357=10 245=10
+```
+
+The assigned dan is recorded explicitly, separately from historical human
+ranks. Disconnected seats are excluded before sampling. The existing rates
+retain 75% of eligible 8d seats and all eligible 9d/10d seats. Original replay
+events and the complete collected game inventory remain available; only
+`retained_seats` controls which decisions enter the prepared records.
+
+Freeze the latest available games for selected four-player bots, then build
+records using the normal pipeline:
+
+```sh
+CUDA_VISIBLE_DEVICES=-1 python -m log_dataset.riichilab \
+  --bots 580 3 357 245 --latest 7500 --workers 8 \
+  --output /path/to/riichilab-source
+python -m log_dataset --archives /path/to/riichilab-source/archives \
+  --reserve /path/to/reserve.json --output /path/to/riichilab-records \
+  --workers 24
+```
+
+Each bot's first saved history page fixes its cursor window. Restarting resumes
+those pages and downloads; use a new output directory to request a newer
+snapshot. Bots with fewer games contribute all available history, with the
+shortfall recorded in `complete.json`. Shared games are downloaded once and
+retain the union of the selected bot seats. Other seats supply replay context
+but do not emit training decisions. Disconnected selected seats are excluded
+because public logs do not identify when fallback actions began.
+
+Original compressed replays, API pages, bot profiles and SHA-256 hashes remain
+alongside the normalized, rank-enriched archives. `collection.json` records the
+selection; `selection.json` records every selected bot/game/seat. Successful
+collection writes `complete.json`; failed downloads prevent completion.

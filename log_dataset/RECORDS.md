@@ -18,22 +18,18 @@ ron declined on the last discard remains a win-pass row before an exhaustive
 draw. Accepted calls censor other seats' losing claims, which are not labeled
 as passes.
 
-Expert imitation draws a corpus-sized budget per pass using 50% natural and
+Recorded training draws a corpus-sized budget per pass using 50% natural and
 50% focused examples. The raw reader remains natural; only the training loader
-applies emphasis. Focused examples use the same live collector categories as
-rollout roots: discard Q disagreement, visible threat at any shanten, keiten,
-improving calls, riichi/dama and defensive sakigiri. Current policy/Q scores
-and saved sakigiri witnesses determine eligibility before each human update.
+applies emphasis. Focus uses public threat, keiten, improving calls,
+riichi/dama and South 4, including every honba. Eligible rows use seeded
+sampling and balanced category targets.
+See the [training sampler contract](../training/README.md).
 Any public opponent threat qualifies a discard row with a legal alternative,
 including when all discards leave the same shanten. The loader computes this
 from existing corpus fields. New records also store `feature/any_visible_threat`
 as a scalar integer (0 or 1). Legacy rows derive the same flag from public
 fields; the model derives it on both ordinary and hypothetical call boards.
 Yaku routes and stored dataset priority values do not select focused examples.
-
-Initializer Monte Carlo selects eligible human roots using that same result.
-Main-loop collection pairs targeted roots with unfiltered normal roots,
-50/50 by root starts. All generated eligible descendants train normally.
 
 Validation uses a deterministic 1/16 decision sample from the natural
 validation partition, stored separately to avoid scanning training shards.
@@ -45,23 +41,56 @@ hands retain their context.
 
 ## Features and labels
 
-The `root-states/` sidecar stores complete native simulator states for retained
-training decisions, keyed by game, hand, decision index, actor and phase. These
-states contain hidden information for simulation and never enter model inputs.
-They preserve actual recorded opponent hands; wall randomization happens when
-forking. Loading regenerates pending public feature rows and accepted-call
-rows from the saved simulator state using the current feature producer;
-saved legal actions, candidate order and decision indices remain unchanged.
-Saved sakigiri witnesses select roots only. Runtime initialization
-requires the completed sidecar to match the dataset summary and input schema.
-
 The [native engine](native_collection/README.md) extracts public features.
-[replay_outcomes.py](replay_outcomes.py) normalizes recorded endings and extracts
-observed settlement labels for replay preparation and self-play.
 [replay.py](replay.py) reconstructs decisions; [training_targets.py](training_targets.py)
 and [scoring.py](scoring.py) produce labels. Hidden hands and later outcomes
 are available to target generation, never to policy inputs.
 [records.py](records.py) defines label names, shapes and serialization.
+
+`label/boundary_event` records what happens while resolving the chosen action.
+Zero means the hand survives; positive values are one plus the event index in
+`boundary_outcomes.EVENTS`, matching the joint settlement event contract.
+This preserves joint ron winners, exhaustive readiness, aborts, and nagashi.
+Riichi includes the selected cut. Accepted chi/pon includes its follow-up cut;
+a competing ron can instead preempt the intended call. Passing a win or kan
+does not include a later own discard. These outcomes never enter model inputs.
+
+New replay observations carry the label inline. An older record decodes to
+`-1`, distinguishable from known survival. Split-Q training requires exact
+labels, supplied for an existing immutable corpus by `boundary_labels.py`:
+
+```sh
+python -m log_dataset.boundary_labels --data DATA --output BOUNDARY \
+    --workers 16 --archive-fallback RETAINED_ARCHIVES
+```
+
+The builder aligns each record to one archive event using its hand identity,
+actor, phase, four discard counters, live-wall count and kan count. Nonunique
+or missing matches fail. It verifies source shard hashes and writes identity
+and output hashes. Set `NYCK_BOUNDARY_LABELS=BOUNDARY` to attach the verified,
+one-byte-per-record sidecars before partition selection and shuffling. Existing
+dataset schemas remain immutable; the extension has its own completion receipt.
+
+Legacy response-pass rows immediately preceding a proven triple-ron abort are
+censored: the three players claimed ron, so their call/pass intentions were
+never observed. `boundary_censoring.py` audits these rare rows against the
+archived hand and native ron legality. For an unannotated abort it also rules
+out wall exhaustion, four declarations, multiple-owner four-kan and four-wind
+aborts before inferring the three claims. Ambiguous cases are retained without
+inventing actions. The corrected replay producer emits the three win accepts
+only when this proof succeeds, and suppresses the fabricated call-pass rows.
+
+```sh
+python -m log_dataset.boundary_censoring --data DATA --boundary BOUNDARY \
+    --output CENSORING --workers 16 --archive-fallback RETAINED_ARCHIVES
+```
+
+Set `NYCK_BOUNDARY_CENSORING=CENSORING` alongside `NYCK_BOUNDARY_LABELS`.
+The sparse receipt selects exact original shard offsets before partitioning
+and shuffling. Originating cuts and observed accepted calls whose later cut
+aborts remain eligible. Existing corpus and boundary sidecars are unchanged.
+The configured exposure budget is unchanged; repeated sampling fills it from
+valid rows. Excluded row counts and source hashes are recorded independently.
 
 The native schema contains 103 tensors and 8,966 bytes per row. Scores and
 ranks use current seat-wind order; other seat axes are actor-relative. Each
@@ -112,8 +141,7 @@ future scoring values are never encoder inputs.
 
 Action labels include `continuation_discard`. Metadata identifies the game,
 hand, decision, actor and partition; sampling sidebands remain separate.
-[sakigiri_witnesses.py](sakigiri_witnesses.py) supplies root-selection witnesses,
-not restoration targets. `records.parse_batch` returns inputs and labels;
+`records.parse_batch` returns inputs and labels;
 `training_data.parse_batch` additionally returns critic supervision.
 
 Consumers validate schemas and scoring definitions against
@@ -121,23 +149,13 @@ Consumers validate schemas and scoring definitions against
 editing metadata cannot convert existing records. See
 [model architecture](../model/ARCHITECTURE.md) for prediction meanings.
 
-## Prepared expert targets
+## Recorded training targets
 
-Prepared records preserve the human action, same-hand outcomes and seven
-belief labels. `expert/mortal_action` is a required scalar int16 byte field
-containing the reference policy’s greedy choice in head-local action space. Decoding maps
-it to the global critic candidate ID, including joint call/discard and open
-kan actions.
-
-The initializer performs five Q-weighted human imitation passes. Each stage
-also trains observed settlement and belief losses. Settlement targets always
-describe the human action actually played.
-Expert weights compare the live learner's Q for the human action with its Q
-for the recorded reference policy action; Q values are never cached.
-
-The summary preserves `preparation.mortal_policy` provenance, source hashes,
-partition counts and validation exclusions. Minibatch updates use prepared
-choices without running the reference policy. MMD uses a separate fixed magnet policy.
+Prepared records preserve played actions, exact boundary/settlement outcomes
+and seven belief labels. Training consumes those observed targets directly.
+Older archives may retain external-policy annotation fields as historical
+metadata; current training neither requires nor reads those action fields.
+Weighted imitation compares recorded-action Q with current-policy expected Q.
 
 Full-game ingestion corroborates omitted riichi acceptances before draws or
 aborts against the next hand's scores and riichi pot. Missing paid deposits
@@ -148,9 +166,8 @@ inputs stay unchanged. Declarations interrupted before payment retain their
 unpaid sticks; missing or inconsistent score evidence is an error, never a
 masked target.
 
-
-Prepared examples store bit-packed completion yaku and han/fu support
-for the decision and each sparse after-call row. Legacy examples derive the
-same flags on the CPU when decoded. Self-play derives them when assembling
-native decision batches. Raw native row widths and SavedModel inputs retain
-their existing layout.
+The main corpus backfill writes a row-aligned byte flag for every train and
+validation record. Set `NYCK_THREAT_BACKFILL` to its completed directory to join
+the flags before partition selection, including when boundary censoring is
+enabled. The manifest binds the sidecar to the dataset summary and records
+the source and flag digests for each shard.

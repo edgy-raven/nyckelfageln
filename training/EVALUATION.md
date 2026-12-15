@@ -19,12 +19,11 @@ before and after saving.
 Keep the model and source together. The `policy` signature returns five action
 heads; the full signature returns the
 [serving tensors](../model/ARCHITECTURE.md#savedmodel-interface). Local applications
-can use `serve.Predictor`.
+can use `model.inference.Predictor`.
 
 ## Recorded-action agreement
 
-Compare a policy with the human action and the reference policy’s recorded
-greedy action on the reserved validation set:
+Compare a policy with recorded actions on the reserved validation set:
 
 ```sh
 python -m training.evaluate_imitation \
@@ -101,45 +100,7 @@ together. Use identical model, opponent and adapter files throughout.
 outputs. Finalization checks every requested seed/seat and replay, then copies
 the replays into the merged match directory for training.
 
-## External reference policy
-
-The evaluator accepts an external reference policy checkpoint (`.pth`, or a
-ZIP containing one checkpoint):
-
-```sh
-python -m training.evaluate \
-  --new /path/to/export/saved_model \
-  --old /path/to/reference-checkpoint.zip \
-  --reference-source /path/to/reference-source \
-  --output /path/to/reference-match \
-  --games 4 --seed 941 --workers 1 --devices -1
-```
-
-Install PyTorch in the evaluation environment. Use reference policy commit
-`0cff2b52982be5b1163aa9a62fb01f03ce91e0d2` and its matching `libriichi` extension.
-Build with the same Python interpreter:
-
-```sh
-git clone https://github.com/Equim-chan/Mortal.git /path/to/reference-source
-git -C /path/to/reference-source checkout 0cff2b52982be5b1163aa9a62fb01f03ce91e0d2
-cd /path/to/reference-source
-PYO3_PYTHON="$(command -v python)" cargo build --release --locked --lib -p libriichi
-python - <<'PY'
-import pathlib
-import shutil
-import sysconfig
-
-shutil.copy2(
-    "target/release/libriichi.so",
-    pathlib.Path(sysconfig.get_paths()["platlib"]) / "libriichi.so",
-)
-PY
-```
-
-The reference policy receives each seat's private MJAI event stream, loads its checkpoint
-strictly and uses greedy legal-action selection with the upstream win guard.
-The reference policy’s source and weights remain external dependencies with their own
-licenses. The match output records their identities for reproducibility.
+## Duplicate rules
 
 Every match uses duplicate South rules. Each wall seed runs the candidate
 once in each seat against three opponents. Ordinary draws follow per-seat
@@ -158,7 +119,5 @@ Measure full-game throughput and memory before increasing concurrency.
 
 `python -m training.checkpoint_match` exports the checkpoint under
 `OUTPUT/policy/` and runs its comparison under `OUTPUT/matches/`. An existing
-export must match the checkpoint hash. The
-[training runner](corrections/README.md#run) accepts this command as a JSON
-argument list.
+export must match the checkpoint hash. Human review uses the resulting measurements to judge the checkpoint.
 The checkpoint command uses the same duplicate South rules for every opponent.

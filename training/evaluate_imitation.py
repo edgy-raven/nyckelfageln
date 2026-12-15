@@ -1,4 +1,4 @@
-"""Score policy agreement with recorded expert and reference actions."""
+"""Score policy agreement with recorded validation actions."""
 
 import argparse
 import hashlib
@@ -141,15 +141,7 @@ def run(args):
 
     @tf.function(input_signature=[tf.TensorSpec([None], tf.string)])
     def score(raw):
-        parsed = tf.io.parse_example(
-            raw,
-            {
-                **records.parse_fields(),
-                records.REFERENCE_ACTION_FIELD: tf.io.FixedLenFeature(
-                    [], tf.string
-                ),
-            },
-        )
+        parsed = tf.io.parse_example(raw, records.parse_fields())
         features, labels = records.decode_batch(parsed)
         head, expert, legal = restoration.policy_choices(features, labels)
         batch = {
@@ -157,7 +149,6 @@ def run(args):
             "head": head,
             "expert": expert,
             "legal": legal,
-            "reference_choice": records.reference_choices(parsed),
         }
         log_policy = actor.distribution(
             policy(
@@ -166,26 +157,19 @@ def run(args):
             batch["head"],
             batch["legal"],
         )
-        return tf.stack(
-            [
-                decision_totals(
-                    batch,
-                    log_policy,
-                    batch[name],
-                    restoration.policy_target_supported(
-                        batch["features"], batch["head"], batch[name]
-                    ),
-                )
-                for name in ("expert", "reference_choice")
-            ]
+        return decision_totals(
+            batch,
+            log_policy,
+            expert,
+            restoration.policy_target_supported(features, head, expert),
         )
 
-    totals = numpy.zeros((2, len(actions.TRAIN_POLICY_HEADS), 8), numpy.float64)
+    totals = numpy.zeros((len(actions.TRAIN_POLICY_HEADS), 8), numpy.float64)
     for raw in batches:
         totals += score(raw).numpy()
     if not numpy.isfinite(totals).all():
         raise ValueError("Nonfinite validation measurements")
-    if not numpy.all(totals[:, :, 0].sum(axis=1) == count):
+    if not numpy.all(totals[:, 0].sum() == count):
         raise ValueError("Validation record count disagrees with manifest")
     return {
         "checkpoint": checkpoint,
@@ -194,8 +178,7 @@ def run(args):
         "partition": "validation",
         "validation_shards": len(paths),
         "evaluated_at": time.time(),
-        "expert": summarize(totals[0]),
-        "reference_policy": summarize(totals[1]),
+        "expert": summarize(totals),
     }
 
 

@@ -153,10 +153,20 @@ class CandidatePool(tf.keras.layers.Layer):
 
 
 def build_policy_heads(
-    *, inputs, context, candidates, selected, predictions, observed, evidence
+    *,
+    inputs,
+    context,
+    candidates,
+    selected,
+    predictions,
+    observed,
+    evidence,
+    attention=None,
 ):
     """Condition each local action on decision and candidate predictions."""
     outputs = {}
+    if attention is not None:
+        candidates = candidates + attention
     cut_evidence = [
         tf.keras.ops.sigmoid(tf.keras.ops.stop_gradient(predictions[name]))
         for name in ("route_affinity_logits", "candidate_ron_logits")
@@ -175,7 +185,10 @@ def build_policy_heads(
         ]
     )
     final = tf.keras.layers.Dense(
-        512, activation="gelu", dtype="float32", name="final_pass"
+        512,
+        activation="gelu",
+        dtype="float32",
+        name="final_pass",
     )(final)
     final = tf.keras.layers.LayerNormalization(
         center=False,
@@ -184,6 +197,7 @@ def build_policy_heads(
         dtype="float32",
         name="final_pass_normalized",
     )(final)
+    final = Capacity(name="study_capacity")(final)
     # Uncomputed actions are constant padding, not learned illegal logits.
     # Only the legal candidate scores participate in policy training.
     final = tf.keras.layers.Dense(1, dtype="float32", name="final_scores")(
@@ -196,6 +210,7 @@ def build_policy_heads(
             context,
         ]
     )[:, :, 0]
+    outputs["unmasked_cut_logits"] = final[:, :111]
     for name, values in (
         ("discard_policy_logits", final[:, :37]),
         ("riichi_policy_logits", final[:, 37:111]),
@@ -352,17 +367,58 @@ def distribution(outputs, heads, legal):
 class CallPolicy(tf.keras.Model):
     """A call choice followed by the ordinary policy on accepted-call states."""
 
-    def __init__(self, policy, hand_context, belief_layer):
+    def fold_candidate_readout(self, compile_score):
+        """Keep checkpoint ownership while eliminating the wide final output."""
+        capacity = self.policy.get_layer("study_capacity")
+        readout = self.policy.get_layer("final_scores")
+        inputs = [
+            self.policy.input,
+            {name: self.policy.output[name] for name in self.readout_inputs},
+        ]
+        outputs = {
+            name: self.policy.output[name] for name in self.readout_heads
+        }
+        independent = {
+            name: outputs[name]
+            for name in (
+                "win_decision_logits",
+                "route_affinity_logits",
+                "route_constraint_loss",
+                "candidate_ron_logits",
+                "constraint_loss",
+            )
+        }
+        before = tf.keras.Function(inputs, [capacity.input, independent])
+        after = tf.keras.Function(
+            [inputs, readout.output, independent], outputs
+        )
+        score = compile_score(
+            lambda values: capacity.scalar_score(values, readout)
+        )
+
+        def folded(inputs):
+            values, heads = before(inputs)
+            return after([inputs, score(values), heads])
+
+        self.readout = folded
+
+    def __init__(self, policy, hand_context, belief_layer, policy_values):
         super().__init__(autocast=False)
         self.policy = policy
+        self.bucket_calls = True
+        self.policy_values = policy_values
         head_names = (
             "win_decision_logits",
             "route_affinity_logits",
+            "route_constraint_loss",
             "candidate_ron_logits",
             "discard_policy_logits",
             "riichi_policy_logits",
+            "unmasked_cut_logits",
             "kan_action_logits",
+            "constraint_loss",
         )
+        self.readout_heads = head_names
         self.readout_inputs = (
             "candidate",
             "selected",
@@ -371,6 +427,9 @@ class CallPolicy(tf.keras.Model):
             "candidate_features",
             "opponent_wait_logits",
             "ron_eligibility_logits",
+            "belief_constraint_loss",
+            "round_completion_yaku_logits_constraint_loss",
+            "round_completion_score_logits_constraint_loss",
         )
         # Reapply the same head graph after pooling. The policy model owns
         # its variables; this function introduces no second set of weights.
@@ -407,6 +466,7 @@ class CallPolicy(tf.keras.Model):
                     "public_threat",
                     "candidate_features",
                 )
+                + ((()))
             },
             name="called_state_encoding",
             autocast=False,
@@ -417,6 +477,9 @@ class CallPolicy(tf.keras.Model):
             "public_threat",
             *beliefs.BELIEF_HEADS,
             *beliefs.COMPLETION_HEADS,
+            "belief_constraint_loss",
+            "round_completion_yaku_logits_constraint_loss",
+            "round_completion_score_logits_constraint_loss",
         )
         self.condition = tf.keras.Function(
             {name: policy.output[name] for name in self.condition_inputs},
@@ -446,6 +509,29 @@ class CallPolicy(tf.keras.Model):
             name="call_choice",
         )
         self.summaries = PolicySummaries(dtype="float32")
+        self.boundary_policy = tf.keras.layers.Dense(
+            1,
+            use_bias=False,
+            kernel_initializer="zeros",
+            name="boundary_policy",
+            dtype="float32",
+        )
+        self.rb1_sensei_prior = tf.keras.layers.Dense(
+            1,
+            use_bias=False,
+            kernel_initializer="zeros",
+            dtype="float32",
+            name="rb1_sensei_prior",
+        )
+        self.rb1_chasing_prior = tf.keras.layers.Dense(
+            1,
+            use_bias=False,
+            kernel_initializer="zeros",
+            dtype="float32",
+            name="rb1_chasing_prior",
+        )
+        self.discard_mask = PolicyMask("discard_policy_logits", dtype="float32")
+        self.riichi_mask = PolicyMask("riichi_policy_logits", dtype="float32")
 
     def candidate_heads(self, features, outputs):
         outputs.update(
@@ -457,21 +543,23 @@ class CallPolicy(tf.keras.Model):
             )
         )
 
-    def call(self, features, training=False):
+    def call(self, features, training=False, score_policy=True, include_q=True):
         features = call_states.with_completion(features)
         current = call_states.base(features)
         outputs = self.encode(current, training=training)
         count = tf.shape(features["post_call_owner"])[0]
-        capacity = tf.bitwise.left_shift(
-            1,
-            tf.cast(
-                tf.math.ceil(
-                    tf.math.log(tf.cast(tf.maximum(count, 1), tf.float32))
-                    / tf.math.log(2.0)
+        capacity = tf.maximum(count, 1)
+        if self.bucket_calls:
+            capacity = tf.bitwise.left_shift(
+                1,
+                tf.cast(
+                    tf.math.ceil(
+                        tf.math.log(tf.cast(tf.maximum(count, 1), tf.float32))
+                        / tf.math.log(2.0)
+                    ),
+                    tf.int32,
                 ),
-                tf.int32,
-            ),
-        )
+            )
         # Bucket only device-side work; sparse transport remains unpadded.
         # One unselected dummy keeps shared convolutions defined when C=0.
         called_features = {
@@ -497,7 +585,10 @@ class CallPolicy(tf.keras.Model):
                 training=False,
                 opponents={
                     name: tf.gather(outputs[name], owners)
-                    for name in beliefs.BELIEF_HEADS
+                    for name in (
+                        *beliefs.BELIEF_HEADS,
+                        "belief_constraint_loss",
+                    )
                 },
             )
         )
@@ -548,6 +639,39 @@ class CallPolicy(tf.keras.Model):
         called["policy_context"] += tf.gather(pooled, owners)
         self.candidate_heads(current, outputs)
         self.candidate_heads(called_features, called)
+        # Shared neural and hand context follows the accepted-call state.
+        # Public event legality remains attached to the original call window.
+        for rows, local in ((current, outputs), (called_features, called)):
+            local["decision_board"] = tf.cast(
+                tf.gather(local["actor_board"], local["selected"][:, 0]),
+                tf.float32,
+            )
+            local["candidate_context"] = tf.concat(
+                [
+                    tf.cast(local["candidate"], tf.float32),
+                    tf.gather(local["belief_context"], local["selected"][:, 0]),
+                    tf.cast(
+                        tf.gather(local["board"], local["selected"][:, 0]),
+                        tf.float32,
+                    ),
+                    self.hand_context(
+                        [rows, local["selected"], local["structure"]]
+                    ),
+                ],
+                axis=-1,
+            )
+            local["engineered_context"] = tf.concat(
+                [
+                    tf.gather(local["head_features"], local["selected"][:, 0]),
+                    local["candidate_features"][:, :89],
+                ],
+                axis=-1,
+            )
+            local["candidate_completion"] = tf.gather(
+                local["completion_context"], local["selected"][:, 0]
+            )
+        for local in (outputs, called):
+            local.pop("unmasked_cut_logits")
         conditional = tf.nn.log_softmax(
             called["discard_policy_logits"][:count], axis=-1
         )
@@ -583,7 +707,10 @@ class CallPolicy(tf.keras.Model):
         response = tf.concat(
             [
                 choice[:, :1],
-                tf.reshape(choice[:, 1:5, None] + conditional, (-1, 148)),
+                tf.reshape(
+                    choice[:, 1:5, None] + conditional,
+                    (-1, 148),
+                ),
                 choice[:, 5:],
             ],
             axis=-1,
@@ -593,42 +720,19 @@ class CallPolicy(tf.keras.Model):
             tf.where(legal, response, -1e4),
             tf.zeros_like(response),
         )
-        # Shared neural and hand context follows the accepted-call state.
-        # Public event legality remains attached to the original call window.
-        for rows, local in ((current, outputs), (called_features, called)):
-            local["candidate_context"] = tf.concat(
-                [
-                    tf.cast(local["candidate"], tf.float32),
-                    tf.gather(local["belief_context"], local["selected"][:, 0]),
-                    tf.cast(
-                        tf.gather(local["board"], local["selected"][:, 0]),
-                        tf.float32,
-                    ),
-                    self.hand_context(
-                        [rows, local["selected"], local["structure"]]
-                    ),
-                ],
-                axis=-1,
-            )
-            local["engineered_context"] = tf.concat(
-                [
-                    tf.gather(local["head_features"], local["selected"][:, 0]),
-                    local["candidate_features"],
-                ],
-                axis=-1,
-            )
-            local["candidate_completion"] = tf.gather(
-                local["completion_context"], local["selected"][:, 0]
-            )
         for name in (
-            "candidate",
-            "structure",
-            "route_affinity_logits",
-            "candidate_ron_logits",
-            "candidate_context",
-            "candidate_completion",
-            "candidate_features",
-            "engineered_context",
+            (
+                "candidate",
+                "structure",
+                "route_affinity_logits",
+                "candidate_ron_logits",
+                "candidate_context",
+                "candidate_completion",
+                "candidate_features",
+                "engineered_context",
+            )
+            + ((("decision_board",)))
+            + ((()))
         ):
             outputs[name] = tf.gather(
                 tf.concat(
@@ -637,6 +741,83 @@ class CallPolicy(tf.keras.Model):
                 order,
             )
         outputs["selected"] = tf.gather(selected, order)
+        if score_policy:
+            split = self.policy_values(features, outputs, include_q=include_q)
+            # Outcome beliefs inform policy; Q values only guide training.
+            evidence = tf.concat(
+                [
+                    split["boundary_probability"],
+                    split["survival_event_probability"],
+                ],
+                axis=-1,
+            )
+            adjustment = self.boundary_policy(evidence)[:, 0]
+            correction = tf.scatter_nd(
+                outputs["selected"],
+                adjustment,
+                [tf.shape(outputs["board"])[0], 295],
+            )
+            for name, local_correction in (
+                ("discard_policy_logits", correction[:, :37]),
+                ("riichi_policy_logits", correction[:, 37:111]),
+                ("kan_action_logits", correction[:, 260:295]),
+                (
+                    "win_decision_logits",
+                    tf.gather(correction, [111, 260], axis=1),
+                ),
+                (
+                    "response_policy_logits",
+                    tf.concat(
+                        [
+                            correction[:, 111:260],
+                            tf.gather(
+                                correction,
+                                261
+                                + tf.cast(
+                                    features["trigger_tile_id"], tf.int32
+                                ),
+                                axis=1,
+                                batch_dims=1,
+                            )[:, None],
+                        ],
+                        axis=1,
+                    ),
+                ),
+            ):
+                outputs[name] += local_correction
+            threat = outputs["public_threat"]
+            flags = current["rb1_riichi"]
+            sensei = (tf.bitwise.bitwise_and(flags, 1) != 0) & ~threat[:, None]
+            scores = current["scores"]
+            ranks = current["ranks"]
+            seat = tf.cast(current["seat_wind"][:, 0], tf.int32)
+            own_score = tf.gather(scores, seat, batch_dims=1)
+            own_rank = tf.gather(ranks, seat, batch_dims=1)
+            target_rank = tf.where(own_rank == 1, 2, 4)
+            target_score = tf.reduce_sum(
+                tf.where(
+                    ranks == tf.cast(target_rank[:, None], ranks.dtype),
+                    scores,
+                    0,
+                ),
+                axis=1,
+            )
+            can_chase = threat & (
+                (own_rank == 4) | (own_score - target_score <= 12000)
+            )
+            chasing = (tf.bitwise.bitwise_and(flags, 2) != 0) & can_chase[
+                :, None
+            ]
+            prior = self.rb1_sensei_prior(
+                tf.cast(sensei[..., None], tf.float32)
+            )
+            prior += self.rb1_chasing_prior(
+                tf.cast(chasing[..., None], tf.float32)
+            )
+            outputs["riichi_policy_logits"] += tf.pad(
+                prior[..., 0], [[0, 0], [37, 0]]
+            )
+            outputs.update(split)
         outputs.update(self.summaries(outputs))
         return outputs
 
@@ -681,4 +862,31 @@ class UnpackCandidates(tf.keras.layers.Layer):
             selected,
             packed,
             (tf.shape(board)[0], 295, packed.shape[-1]),
+        )
+
+
+class Capacity(tf.keras.layers.Layer):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.width = 1024
+        self.hidden = tf.keras.layers.Dense(
+            self.width, activation="gelu", name="capacity_hidden"
+        )
+        self.output_layer = tf.keras.layers.Dense(
+            512,
+            use_bias=False,
+            kernel_initializer="zeros",
+            name="capacity_output",
+        )
+
+    def call(self, values):
+        return values + self.output_layer(self.hidden(values))
+
+    def scalar_score(self, values, readout):
+        """Associate the two final linear maps before applying them to rows."""
+        projected = tf.linalg.matmul(self.output_layer.kernel, readout.kernel)
+        return (
+            tf.linalg.matmul(values, readout.kernel)
+            + tf.linalg.matmul(self.hidden(values), projected)
+            + readout.bias
         )

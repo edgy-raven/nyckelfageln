@@ -1,5 +1,3 @@
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
-
 #[cfg(test)]
 #[repr(C)]
 #[derive(Clone)]
@@ -16,21 +14,6 @@ pub struct Analysis {
 }
 
 unsafe extern "C" {
-    fn nyanten_shanten(counts: *const u8) -> u8;
-    fn nyanten_standard_shanten(counts: *const u8) -> u8;
-    fn nyanten_families(counts: *const u8) -> u32;
-    fn nyanten_yaku_shanten(counts: *const u8, melds: *const u8, meld_count: u32) -> u32;
-    fn nyanten_tenpai_paths(
-        counts: *const u8,
-        unavailable: *const u8,
-        candidate_mask: u64,
-        max_draws: u32,
-        nodes: u32,
-        route_hands: *mut u8,
-        route_weights: *mut u64,
-        route_capacity: u32,
-        route_count: *mut u32,
-    ) -> bool;
     #[cfg(test)]
     fn nyanten_analyze_features(
         counts: *const u8,
@@ -54,114 +37,8 @@ unsafe extern "C" {
     );
     #[cfg(test)]
     fn nyanten_tenpai_discards(counts: *const u8, waits: *mut u64);
+    #[cfg(test)]
     fn nyanten_draw(counts: *const u8, mode: u32) -> u64;
-}
-
-fn tile_counts(counts: &[u8]) -> PyResult<&[u8; 34]> {
-    let counts = <&[u8; 34]>::try_from(counts)
-        .map_err(|_| PyValueError::new_err("Expected 34 tile counts"))?;
-    if counts.iter().any(|&count| count > 4) {
-        return Err(PyValueError::new_err("Tile counts must be at most four"));
-    }
-    Ok(counts)
-}
-
-fn hand(counts: &[u8]) -> PyResult<&[u8; 34]> {
-    let counts = tile_counts(counts)?;
-    if counts.iter().map(|&count| u32::from(count)).sum::<u32>() > 14 {
-        return Err(PyValueError::new_err("A hand can contain at most 14 tiles"));
-    }
-    Ok(counts)
-}
-
-fn families(value: u32) -> (i32, i32, i32) {
-    let distance = |shift: u32| ((value >> shift) & 255) as i32 - 1;
-    (distance(0), distance(8), distance(16))
-}
-
-#[pyfunction]
-pub fn shanten(counts: &[u8], all_forms: bool) -> PyResult<i32> {
-    let counts = hand(counts)?.as_ptr();
-    let value = unsafe {
-        if all_forms {
-            nyanten_shanten(counts)
-        } else {
-            nyanten_standard_shanten(counts)
-        }
-    };
-    Ok(i32::from(value) - 1)
-}
-
-#[pyfunction]
-pub fn shanten_families(counts: &[u8]) -> PyResult<(i32, i32, i32)> {
-    Ok(families(unsafe { nyanten_families(hand(counts)?.as_ptr()) }))
-}
-
-#[pyfunction]
-pub fn yaku_shanten(py: Python<'_>, counts: &[u8], melds: &[u8]) -> PyResult<(i32, i32, i32)> {
-    let counts = hand(counts)?;
-    if melds.len() > 16 || melds.len() % 4 != 0 || melds.iter().any(|&tile| tile > 34) {
-        return Err(PyValueError::new_err("Expected up to four padded melds"));
-    }
-    Ok(py.detach(|| {
-        families(unsafe {
-            nyanten_yaku_shanten(counts.as_ptr(), melds.as_ptr(), (melds.len() / 4) as u32)
-        })
-    }))
-}
-
-fn draw(counts: &[u8; 34], all_forms: bool) -> (i32, u64) {
-    let value = unsafe { nyanten_draw(counts.as_ptr(), u32::from(all_forms)) };
-    ((value >> 34) as i32 - 1, value & ((1u64 << 34) - 1))
-}
-
-#[pyfunction]
-pub fn improving_tiles(py: Python<'_>, counts: &[u8], all_forms: bool) -> PyResult<(i32, u64)> {
-    let counts = hand(counts)?;
-    Ok(py.detach(|| draw(counts, all_forms)))
-}
-
-#[pyfunction]
-pub fn tenpai_routes<'py>(
-    py: Python<'py>,
-    counts: &[u8],
-    unavailable: &[u8],
-    candidate_mask: u64,
-) -> PyResult<Option<(Bound<'py, PyBytes>, Vec<u64>)>> {
-    let counts = hand(counts)?;
-    let unavailable = tile_counts(unavailable)?;
-    if counts
-        .iter()
-        .enumerate()
-        .any(|(tile, &count)| count == 0 && candidate_mask & (1 << tile) != 0)
-    {
-        return Err(PyValueError::new_err("A requested discard is absent from the hand"));
-    }
-    let result = py.detach(|| {
-        let mut hands = vec![0; 4096 * 34];
-        let mut weights = vec![0; 4096];
-        let mut size = 0;
-        let complete = unsafe {
-            nyanten_tenpai_paths(
-                counts.as_ptr(),
-                unavailable.as_ptr(),
-                candidate_mask,
-                3,
-                512,
-                hands.as_mut_ptr(),
-                weights.as_mut_ptr(),
-                weights.len() as u32,
-                &mut size,
-            )
-        };
-        if !complete {
-            return None;
-        }
-        hands.truncate(size as usize * 34);
-        weights.truncate(size as usize);
-        Some((hands, weights))
-    });
-    Ok(result.map(|(hands, weights)| (PyBytes::new(py, &hands), weights)))
 }
 
 #[cfg(test)]
@@ -202,14 +79,16 @@ pub fn tenpai_discards(counts: &[u8; 34]) -> [u64; 34] {
 
 #[cfg(test)]
 pub fn improving(counts: &[u8; 34]) -> (i32, u64) {
-    draw(counts, true)
+    let value = unsafe { nyanten_draw(counts.as_ptr(), 1) };
+    ((value >> 34) as i32 - 1, value & ((1u64 << 34) - 1))
 }
 
 #[cfg(test)]
 pub fn efficiency(counts: &[u8; 34], unavailable: &[u8; 34]) -> [f64; 3] {
-    let (distance, mask) = improving(counts);
+    let value = unsafe { nyanten_draw(counts.as_ptr(), 1) };
+    let mask = value & ((1u64 << 34) - 1);
     [
-        distance as f64 / 8.0,
+        (value >> 34) as f64 / 8.0 - 1.0 / 8.0,
         mask.count_ones() as f64 / 34.0,
         (0..34)
             .filter(|tile| mask & (1 << tile) != 0)

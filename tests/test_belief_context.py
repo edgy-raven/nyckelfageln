@@ -6,7 +6,7 @@ import tensorflow as tf
 from model import beliefs, critic
 
 
-def test_moments_weight_conditional_probabilities_and_bound_count_variance():
+def test_moments_combine_conditional_probabilities_and_expected_counts():
     probability = tf.Variable(
         tf.concat(
             [
@@ -17,10 +17,7 @@ def test_moments_weight_conditional_probabilities_and_bound_count_variance():
                     ),
                     [1, 408],
                 ),
-                tf.reshape(
-                    tf.tile([[[[0.5, 0.0, 0.0, 0.0, 0.5]]]], [1, 3, 37, 1]),
-                    [1, 555],
-                ),
+                tf.fill((1, 111), 0.5),
             ],
             -1,
         )
@@ -29,14 +26,13 @@ def test_moments_weight_conditional_probabilities_and_bound_count_variance():
     with tf.GradientTape() as tape:
         features = layer.moments(probability)
         total = tf.reduce_sum(features)
-    shanten, wait, improve, mean, variance, entropy = tf.split(
-        features, [4, 34, 34, 37, 37, 1], -1
+    shanten, wait, improve, mean, entropy = tf.split(
+        features, [4, 34, 34, 37, 1], -1
     )
     numpy.testing.assert_array_equal(shanten, [[[1, 0, 0, 0]] * 3])
     numpy.testing.assert_array_equal(wait, 0)
     numpy.testing.assert_array_equal(improve, 0)
     numpy.testing.assert_array_equal(mean, 0.5)
-    numpy.testing.assert_array_equal(variance, 1)
     numpy.testing.assert_array_equal(entropy, 0)
     assert numpy.isfinite(tape.gradient(total, probability)).all()
     probability.assign(
@@ -44,18 +40,17 @@ def test_moments_weight_conditional_probabilities_and_bound_count_variance():
             [
                 tf.fill((1, 12), 0.25),
                 probability[:, 12:420],
-                tf.fill((1, 555), 0.2),
+                tf.fill((1, 111), 0.2),
             ],
             -1,
         )
     )
-    _, wait, improve, mean, variance, entropy = tf.split(
-        layer.moments(probability), [4, 34, 34, 37, 37, 1], -1
+    _, wait, improve, mean, entropy = tf.split(
+        layer.moments(probability), [4, 34, 34, 37, 1], -1
     )
     numpy.testing.assert_array_equal(wait, 0)
     numpy.testing.assert_allclose(improve, 0.75)
-    numpy.testing.assert_allclose(mean, 0.5)
-    numpy.testing.assert_allclose(variance, 0.5)
+    numpy.testing.assert_allclose(mean, 0.2)
     numpy.testing.assert_allclose(entropy, 1)
 
 
@@ -114,9 +109,9 @@ def test_critic_moment_residual_starts_inert_under_mixed_global_policy():
                 tf.random.stateless_normal((2, 384), [8, 1]),
                 tf.fill((2, 12), 0.25),
                 tf.fill((2, 408), 0.5),
-                tf.fill((2, 555), 0.2),
+                tf.fill((2, 111), 0.2),
                 tf.random.stateless_normal(
-                    (2, 4356 - 384 - critic.BELIEF_WIDTH), [8, 2]
+                    (2, 4356 + 512 - 384 - critic.BELIEF_WIDTH), [8, 2]
                 ),
             ],
             -1,
@@ -128,7 +123,7 @@ def test_critic_moment_residual_starts_inert_under_mixed_global_policy():
     for layer in model.refinement:
         assert layer.compute_dtype == "float32"
         numpy.testing.assert_array_equal(layer(hidden), 0)
-    base = model.state(state[:, : -4 * model.player_width])
+    base = model.state(state[:, : -512 - 4 * model.player_width])
     numpy.testing.assert_array_equal(hidden, base)
     assert model.self_player.compute_dtype == "float32"
     assert model.opponent_players.compute_dtype == "float32"
@@ -147,7 +142,11 @@ def test_critic_moment_residual_starts_inert_under_mixed_global_policy():
     numpy.testing.assert_array_equal(updated_players[:, 0], players[:, 0])
     assert numpy.any(updated_players[:, 1:] != players[:, 1:])
     with tf.GradientTape() as tape:
-        total = tf.reduce_sum(model.event_logits(state))
+        total = tf.reduce_sum(
+            model.event_logits(
+                tf.concat([state, tf.zeros((2, 3)), tf.ones((2, 61))], -1)
+            )
+        )
     gradient = tape.gradient(total, state)
     assert numpy.isfinite(gradient).all()
     assert numpy.any(gradient[:, 384 : 384 + critic.BELIEF_WIDTH])

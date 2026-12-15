@@ -3,32 +3,39 @@
 import numpy
 import tensorflow as tf
 
-from model import critic
 from tests import settlement_reference
+from training import auxiliary
+
+
+def test_settlement_and_beliefs_balance_against_q_without_constraints():
+    values = tf.Variable([4.0, 2.0, 0.2, 100.0])
+    with tf.GradientTape() as tape:
+        groups = auxiliary.objective_terms(
+            {
+                "payment_nll": values[0],
+                "conditional_q_mse": values[2],
+                "critic_constraint_loss": values[3],
+            },
+            {"belief": values[1]},
+        )
+        objective = groups["supervised_loss"]
+    numpy.testing.assert_allclose(groups["belief_loss"], 6.0)
+    numpy.testing.assert_allclose(
+        objective, 6 * auxiliary.BELIEF_WEIGHT + 0.2 * auxiliary.Q_MSE_WEIGHT
+    )
+    numpy.testing.assert_allclose(
+        tape.gradient(objective, values),
+        [
+            auxiliary.BELIEF_WEIGHT,
+            auxiliary.BELIEF_WEIGHT,
+            auxiliary.Q_MSE_WEIGHT,
+            0,
+        ],
+    )
 
 
 def test_q_and_outcome_beliefs_share_attention_but_not_readouts():
-    inputs = settlement_reference.inputs()
-    inputs.update(
-        state=tf.concat(
-            [
-                tf.fill((1, 12), 0.25),
-                tf.fill((1, 408), 0.5),
-                tf.fill((1, 555), 0.2),
-                tf.ones((1, 60)),
-                tf.zeros((1, critic.PREDICTED_TAIL_WIDTH)),
-                tf.ones((1, 32)),
-            ],
-            -1,
-        ),
-        opened=tf.zeros((1, 4), tf.bool),
-        public_fu=tf.zeros((1, 4), tf.int32),
-        public_bonus=tf.zeros((1, 4), tf.int32),
-        yakuman_allowed=tf.ones((1, 4), tf.bool),
-    )
-    layer = critic.PaymentCritic(
-        engineered_width=0, belief_offset=0, player_width=8
-    )
+    layer, inputs = settlement_reference.critic_example()
     with tf.GradientTape(persistent=True) as tape:
         outputs = layer.distributions(inputs)
         q_loss = tf.reduce_sum(tf.square(outputs["action_q"] - 1.0))

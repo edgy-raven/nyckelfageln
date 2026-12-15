@@ -3,7 +3,7 @@
 import tensorflow as tf
 
 from log_dataset import call_states, training_data
-from model import critic, joint_settlement
+from model import joint_settlement
 from training import auxiliary
 
 
@@ -29,7 +29,7 @@ class AdamW(tf.keras.optimizers.AdamW):
         super()._backend_apply_gradients(grads, trainable_variables)
 
     def _apply_weight_decay(self, variables):
-        # Each replica calls this optimizer after explicit gradient reduction.
+        # Apply inside each replica after explicit all-reduce.
         # Local assignments avoid Keras' nested cross-replica merge_call.
         for variable in variables:
             self.assign_sub(
@@ -42,7 +42,13 @@ class AdamW(tf.keras.optimizers.AdamW):
             self.update_step(gradient, variable, learning_rate)
 
 
-def apply_gradients(optimizer, tape, loss, variables, *, report=None):
+@tf.function(jit_compile=True)
+def gradient_norm(gradients):
+    """Fuse the finite-gradient norm reduction across the parameter tensors."""
+    return tf.linalg.global_norm(gradients)
+
+
+def apply_gradients(optimizer, tape, loss, variables):
     # Sum repeated tile entries locally: each embedding has only 34 rows.
     # Clip and synchronize the actual table gradient, not every occurrence.
     pairs = [
@@ -50,26 +56,29 @@ def apply_gradients(optimizer, tape, loss, variables, *, report=None):
         for gradient, variable in zip(tape.gradient(loss, variables), variables)
         if gradient is not None
     ]
-    gradients = [gradient for gradient, _ in pairs]
-    if report is not None:
-        replicas = tf.distribute.get_strategy().num_replicas_in_sync
-        gradients.append(
-            tf.stop_gradient(tf.stack(list(report.values()))) / replicas
-        )
     gradients = tf.distribute.get_replica_context().all_reduce(
-        tf.distribute.ReduceOp.SUM, gradients
-    )
-    reported = (
-        {} if report is None else dict(zip(report, tf.unstack(gradients.pop())))
+        tf.distribute.ReduceOp.SUM, [gradient for gradient, _ in pairs]
     )
     norm = tf.debugging.check_numerics(
-        tf.linalg.global_norm(gradients), "Non-finite global gradient norm"
+        gradient_norm(gradients), "Non-finite global gradient norm"
     )
     with tf.control_dependencies([norm]):
         optimizer.apply_gradients(
             zip(gradients, [variable for _, variable in pairs])
         )
-    return {**reported, "gradient/global_norm": norm}
+    return {"gradient/global_norm": norm}
+
+
+def actor_action_values(features, outputs, selected):
+    """Reuse the detached Q mixture from this same actor forward pass."""
+    values = tf.reduce_sum(
+        outputs["boundary_probability"] * outputs["conditional_q"], axis=-1
+    )
+    return tf.scatter_nd(
+        tf.boolean_mask(outputs["selected"], selected),
+        tf.boolean_mask(tf.stop_gradient(values), selected),
+        [tf.shape(features["decision_phase"])[0], 295],
+    )
 
 
 def action_values(
@@ -106,7 +115,7 @@ def action_values(
 
 
 class CriticTrainer:
-    """Observed settlement, direct Q and supervised beliefs."""
+    """Observed payments and supervised beliefs."""
 
     def __init__(self, network, features, learning_rate):
         self.network = network
@@ -122,10 +131,11 @@ class CriticTrainer:
     def critic_update(self, batch, valid):
         features = call_states.unpack(batch["features"], self.feature_packing)
         with tf.GradientTape() as tape:
-            encoded = self.network.encoder(features, training=False)
-            state = self.network.candidate_context(features, encoded)
+            encoded = self.network.encoder(
+                features, training=False, score_policy=False
+            )
             observed = self.network.chosen_inputs(
-                features, encoded, state, batch["chosen"]
+                features, encoded, batch["chosen"]
             )
             statistics = self.network.critic.supervised_statistics(
                 observed,
@@ -135,12 +145,11 @@ class CriticTrainer:
                     ending_kind=batch["ending_kind"],
                     ending_source=batch["ending_source"],
                     ending_tenpai=batch["ending_tenpai"],
+                    boundary_event=batch["boundary_event"],
                 ),
                 valid=valid,
-                training=True,
             )
-            metrics = critic.metrics_from_statistics(statistics)
-            _, supervised = auxiliary.reduce_terms(
+            metrics, supervised = auxiliary.reduce_terms(
                 features=features,
                 labels=batch["labels"],
                 outputs=self.network.supervised_heads(
@@ -148,29 +157,16 @@ class CriticTrainer:
                 ),
                 valid=valid,
                 terms={},
-                counts=batch.get("loss_normalizers"),
+                critic_statistics=statistics,
             )
-            loss = critic.settlement_objective(metrics) + tf.add_n(
-                list(supervised.values())
-            )
-            scaled = loss / tf.distribute.get_strategy().num_replicas_in_sync
-        updates = apply_gradients(
-            self.optimizer,
-            tape,
-            scaled,
-            self.network.trainable_variables,
-            report=supervised if "loss_normalizers" in batch else None,
-        )
-        supervised.update(
-            {
-                name: updates.pop(name)
-                for name in supervised.keys() & updates.keys()
-            }
-        )
+            groups = auxiliary.objective_terms(metrics, supervised)
+            loss = groups["supervised_loss"]
         return {
             **metrics,
             **supervised,
-            **updates,
-            "loss": critic.settlement_objective(metrics)
-            + tf.add_n(list(supervised.values())),
+            **apply_gradients(
+                self.optimizer, tape, loss, self.network.trainable_variables
+            ),
+            **groups,
+            "loss": loss,
         }

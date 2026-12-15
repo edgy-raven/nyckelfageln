@@ -6,16 +6,39 @@ import types
 import numpy
 import riichienv
 
-from log_dataset import replay_outcomes
-from model import payment_scoring
+from model import outcomes
 
 from . import _native_collection, shanten
 
 # Bonus counts are exact until ordinary hand value saturates at kazoe.
 BONUS_HAN = tuple(range(14))
-CELLS = tuple(map(tuple, numpy.argwhere(payment_scoring.PAYMENT_CELLS)))
+CELLS = tuple(map(tuple, numpy.argwhere(outcomes.PAYMENT_CELLS)))
 
-NAMES = payment_scoring.YAKU_NAMES
+NAMES = (
+    "pinfu",
+    "tanyao",
+    "iipeikou",
+    "haku",
+    "hatsu",
+    "chun",
+    "seat_wind",
+    "round_wind",
+    "sanshoku_doujun",
+    "ittsuu",
+    "chanta",
+    "honroutou",
+    "toitoi",
+    "sanankou",
+    "sankantsu",
+    "sanshoku_doukou",
+    "chiitoitsu",
+    "shousangen",
+    "honitsu",
+    "junchan",
+    "ryanpeikou",
+    "chinitsu",
+    "yakuman",
+)
 YAKU_IDS = {
     "pinfu": 14,
     "tanyao": 12,
@@ -445,7 +468,7 @@ def bonus_han_scores(ctx):
         points = (
             8000 * (han // 13)
             if base.yakuman
-            else payment_scoring.basic_points(han, base.fu)
+            else outcomes.basic_points(han, base.fu)
         )
         dealer = ctx.conditions.player_wind == riichienv.Wind.East
         result[bonus] = [
@@ -486,15 +509,22 @@ def round_labels(events):
             rounds[key] = []
         if event["type"] not in ("start_game", "end_game"):
             rounds[key].append(event)
+    rounds = {
+        key: rows
+        for key, rows in rounds.items()
+        if not outcomes.platform_error(rows)
+    }
     result = {
         key: {
             "bonus": numpy.full((2, 4, 4), -1, numpy.int16),
             "score": numpy.full((2, 4, 4, len(BONUS_HAN)), -1, numpy.int16),
-            "payment": replay_outcomes.terminal_payments(rows),
+            "payment": outcomes.terminal_payments(rows),
         }
         for key, rows in rounds.items()
     }
-    for key, ctx in win_contexts(events):
+    for key, ctx in win_contexts(
+        event for hand in rounds.values() for event in hand
+    ):
         amounts, observed, details = bonus_han_scores(ctx)
         kind = int(ctx.conditions.tsumo)
         payments = result[key]["payment"][kind, :, ctx.seat]
@@ -540,7 +570,7 @@ def round_labels(events):
                 )
             valid = numpy.all(amounts >= 0, axis=1)
             result[key]["score"][kind, payer, ctx.seat, valid] = [
-                payment_scoring.score_class(int(han), int(fu), bool(yakuman))
+                outcomes.score_class(int(han), int(fu), bool(yakuman))
                 for han, fu, yakuman in details[valid]
             ]
             result[key]["bonus"][kind, payer, ctx.seat] = (

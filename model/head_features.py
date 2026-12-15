@@ -16,18 +16,20 @@ def candidate_evidence(inputs, selected):
     tile = tf.where(discard, action % 37, tf.where(kan, action - 261, 37))
     base = tf.gather(list(range(34)) + [4, 13, 22, 34], tile)
     meld_tiles = tf.cast(
-        tf.gather(inputs["meld_tiles"][:, 0, :, 0], selected[:, 0]), tf.int32
+        input_features.gather(inputs["meld_tiles"][:, 0, :, 0], selected[:, 0]),
+        tf.int32,
     )
     meld_base = tf.where(meld_tiles < 34, meld_tiles, 4 + 9 * (meld_tiles - 34))
     added_kan = kan & tf.reduce_any(
-        (tf.gather(inputs["meld_type"][:, 0], selected[:, 0]) == 2)
+        (input_features.gather(inputs["meld_type"][:, 0], selected[:, 0]) == 2)
         & (meld_base == base[:, None]),
         axis=-1,
     )
     return tf.concat(
         [
             input_features.tile_features(
-                tile, tf.gather(inputs["tile_embedding"], selected[:, 0])
+                tile,
+                input_features.gather(inputs["tile_embedding"], selected[:, 0]),
             ),
             tf.cast(
                 tf.stack(
@@ -126,12 +128,16 @@ def observed(inputs):
 def projected_draws(inputs, selected):
     """Ordinary draw counts and last drawer if this action takes effect."""
     remaining = tf.cast(
-        tf.gather(inputs["live_wall_count"], selected[:, 0]), tf.int32
+        input_features.gather(inputs["live_wall_count"], selected[:, 0]),
+        tf.int32,
     ) - tf.cast(selected[:, 1] >= 261, tf.int32)
     source = tf.where(
-        (tf.gather(inputs["decision_phase"], selected[:, 0]) == 1)
+        (input_features.gather(inputs["decision_phase"], selected[:, 0]) == 1)
         & (selected[:, 1] == 111),
-        tf.cast(tf.gather(inputs["trigger_source"], selected[:, 0]), tf.int32),
+        tf.cast(
+            input_features.gather(inputs["trigger_source"], selected[:, 0]),
+            tf.int32,
+        ),
         0,
     )
     return tf.stack(
@@ -160,11 +166,15 @@ def last_draw_context(inputs, selected):
     pass continues after the discarder; our chii/pon continues after us.
     """
     wall = tf.cast(
-        tf.gather(inputs["live_wall_count"], selected[:, 0]), tf.int32
+        input_features.gather(inputs["live_wall_count"], selected[:, 0]),
+        tf.int32,
     )
-    response = tf.gather(inputs["decision_phase"], selected[:, 0]) == 1
+    response = (
+        input_features.gather(inputs["decision_phase"], selected[:, 0]) == 1
+    )
     source = tf.cast(
-        tf.gather(inputs["trigger_source"], selected[:, 0]), tf.int32
+        input_features.gather(inputs["trigger_source"], selected[:, 0]),
+        tf.int32,
     )
     return tf.concat(
         [
@@ -173,13 +183,15 @@ def last_draw_context(inputs, selected):
                     [
                         (wall == 0)
                         & (
-                            tf.gather(
+                            input_features.gather(
                                 inputs["current_draw_valid"], selected[:, 0]
                             )
                             > 0
                         )
                         & (
-                            tf.gather(inputs["rinshan_state"], selected[:, 0])
+                            input_features.gather(
+                                inputs["rinshan_state"], selected[:, 0]
+                            )
                             == 0
                         ),
                         (wall == 0) & response,
@@ -202,12 +214,27 @@ def candidate(inputs, selected):
         [
             selected[:, 0],
             tf.cast(
-                tf.gather_nd(actions.candidate_hand_indices(inputs), selected),
+                input_features.gather(
+                    actions.candidate_hand_indices(inputs), selected, nd=True
+                ),
                 tf.int32,
             ),
         ],
         axis=-1,
     )
+    retained = []
+    retained = [
+        tf.einsum(
+            "nt,ntd->nd",
+            tf.cast(
+                input_features.gather(
+                    inputs["candidate_hand_counts"], hands, nd=True
+                ),
+                tf.float32,
+            ),
+            input_features.gather(inputs["tile_embedding"], selected[:, 0]),
+        )
+    ]
     values = [
         candidate_evidence(inputs, selected),
         last_draw_context(inputs, selected),
@@ -217,7 +244,7 @@ def candidate(inputs, selected):
         "candidate_yaku_shanten",
         "candidate_fu",
     ):
-        field = tf.gather_nd(inputs[name], hands)
+        field = input_features.gather(inputs[name], hands, nd=True)
         values.append(
             tf.reshape(
                 tf.math.asinh(tf.cast(field, tf.float32)),
@@ -247,7 +274,7 @@ def candidate(inputs, selected):
         "action_value_eligible",
         "action_open_yaku_restricted",
     ):
-        field = tf.gather_nd(inputs[name], scoring)
+        field = input_features.gather(inputs[name], scoring, nd=True)
         values.append(
             tf.reshape(
                 tf.math.asinh(tf.cast(field, tf.float32)),
@@ -268,16 +295,17 @@ def candidate(inputs, selected):
         "discard_action_all_ukeire_count",
     ):
         values.append(
-            tf.gather_nd(
+            input_features.gather(
                 tf.pad(
                     tf.math.asinh(tf.cast(inputs[name], tf.float32)),
                     [[0, 0], [0, 1]],
                 ),
                 cuts,
+                nd=True,
             )[:, None]
         )
     values.append(
-        tf.gather_nd(
+        input_features.gather(
             tf.pad(inputs["kan_efficiency"], [[0, 0], [0, 1], [0, 0]]),
             tf.stack(
                 [
@@ -286,10 +314,11 @@ def candidate(inputs, selected):
                 ],
                 axis=-1,
             ),
+            nd=True,
         )
     )
     values.append(
-        tf.gather_nd(
+        input_features.gather(
             tf.pad(
                 tf.concat(
                     [
@@ -303,9 +332,12 @@ def candidate(inputs, selected):
             tf.stack(
                 [selected[:, 0], tf.minimum(selected[:, 1], 111)], axis=-1
             ),
+            nd=True,
         )[:, None]
     )
-    return tf.concat([tf.cast(value, tf.float32) for value in values], axis=-1)
+    return tf.concat(
+        [tf.cast(value, tf.float32) for value in [*values, *retained]], axis=-1
+    )
 
 
 @tf.keras.utils.register_keras_serializable(package="nejimakidori")

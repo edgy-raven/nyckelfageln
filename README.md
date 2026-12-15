@@ -15,7 +15,7 @@ dataset tools, training and evaluation workflows, and release metadata.
 | Prepare recorded games | [Datasets](log_dataset/README.md) |
 | Train a model | [Training](training/README.md) |
 | Export and compare models | [Evaluation](training/EVALUATION.md) |
-| Understand model predictions | [Model](model/README.md) |
+| Understand predictions and constraints | [Model](model/README.md) |
 
 ## Repository map
 
@@ -26,6 +26,7 @@ dataset tools, training and evaluation workflows, and release metadata.
 | `training/` | Imitation, self-play, policy improvement and evaluation |
 | `weights/` | Release metadata and checksums |
 | `tests/` | Unit tests |
+| `benchmarks/` | Optional performance measurements |
 | `docker/` | Reproducible training environment |
 
 ## Development

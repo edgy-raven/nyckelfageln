@@ -58,7 +58,9 @@ def test_local_safety_tracks_red_cuts_riichi_and_kan_without_fake_discards():
 
 def test_temporary_genbutsu_survives_draw_and_tsumogiri_until_tedashi():
     events = json.loads(
-        pathlib.Path("tests/fixtures/model/passed_7m.json").read_text()
+        (
+            pathlib.Path(__file__).parent / "fixtures/model/passed_7m.json"
+        ).read_text()
     )
     # Seat 0 passes seat 3's 7m, draws, then tsumogiris South. Seat 2 observes.
     for end, tedashi, temporary in (

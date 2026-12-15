@@ -11,7 +11,18 @@ ROW_DTYPE = numpy.dtype(
         for name, spec in _native_collection.INPUTS.items()
     ]
 )
+# A called child cannot declare riichi. Retain the established stored width.
+STORED_CALL_ROW = numpy.dtype(
+    [
+        (name, ROW_DTYPE[name])
+        for name in ROW_DTYPE.names
+        if name != "rb1_riichi"
+    ]
+)
 CALL_DTYPE = numpy.dtype([("option", "int8"), ("features", ROW_DTYPE)])
+STORED_CALL_DTYPE = numpy.dtype(
+    [("option", "int8"), ("features", STORED_CALL_ROW)]
+)
 INPUTS = {
     **_native_collection.INPUTS,
     **{
@@ -31,7 +42,7 @@ COMPLETION_INPUTS = {
         "dtype": "bool",
     },
     "completion_score_support": {
-        "shape": [1, 2, len(payment_scoring.SCORE_STATES)],
+        "shape": [1, 2, len(payment_scoring.SCORES)],
         "dtype": "bool",
     },
 }
@@ -259,9 +270,9 @@ def unpack(packed, packing):
 
 
 def serialize(features):
-    calls = numpy.empty(len(features["post_call_owner"]), CALL_DTYPE)
+    calls = numpy.empty(len(features["post_call_owner"]), STORED_CALL_DTYPE)
     calls["option"] = features["post_call_option"]
-    for name in ROW_DTYPE.names:
+    for name in STORED_CALL_ROW.names:
         calls["features"][name] = features["post_call_" + name]
     return calls.tobytes()
 
@@ -270,11 +281,12 @@ def decode(serialized):
     import tensorflow as tf
 
     lengths = tf.strings.length(serialized, unit="BYTE")
-    counts = lengths // CALL_DTYPE.itemsize
+    width = STORED_CALL_DTYPE.itemsize
+    counts = lengths // width
     with tf.control_dependencies(
         [
             tf.debugging.assert_equal(
-                counts * CALL_DTYPE.itemsize,
+                counts * width,
                 lengths,
                 message="Post-call record width mismatch",
             )
@@ -282,10 +294,10 @@ def decode(serialized):
     ):
         raw = tf.reshape(
             tf.io.decode_raw(tf.strings.reduce_join(serialized), tf.int8),
-            [-1, CALL_DTYPE.itemsize],
+            [-1, width],
         )
     calls = {}
-    for name, (dtype, offset) in ROW_DTYPE.fields.items():
+    for name, (dtype, offset) in STORED_CALL_ROW.fields.items():
         spec = _native_collection.INPUTS[name]
         bytes_ = raw[:, 1 + offset : 1 + offset + dtype.itemsize]
         scalar = tf.as_dtype(spec["dtype"])
@@ -299,6 +311,7 @@ def decode(serialized):
         calls["post_call_" + name] = tf.reshape(bytes_, [-1, *spec["shape"]])
     return {
         **calls,
+        "post_call_rb1_riichi": tf.zeros([tf.shape(raw)[0], 37], tf.int8),
         "post_call_owner": tf.repeat(tf.range(tf.size(counts)), counts),
         "post_call_option": tf.cast(raw[:, 0], tf.int32),
     }

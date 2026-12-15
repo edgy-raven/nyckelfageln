@@ -10,8 +10,8 @@ import sys
 WORKER = r"""
 import json
 import sys
-from log_dataset import features
-from model import actions, policy
+from log_dataset import call_states, features
+from model import actions
 from log_dataset import replay
 import numpy
 import riichienv
@@ -22,7 +22,22 @@ for device in tf.config.list_physical_devices("GPU"):
         device,
         [tf.config.LogicalDeviceConfiguration(memory_limit=int(sys.argv[2]))],
     )
-predictor = policy.Policy(sys.argv[1])
+signatures = tf.saved_model.load(sys.argv[1]).signatures
+predict = signatures["policy"]
+
+
+def infer(values):
+    values = call_states.batch(values)
+    output = predict(
+        **{
+            key: tf.convert_to_tensor(
+                values[key], dtype=spec.dtype
+            )
+            for key, spec in predict.structured_input_signature[1].items()
+        }
+    )
+    return {name: value.numpy() for name, value in output.items()}
+
 
 contexts = {}
 for line in sys.stdin:
@@ -94,10 +109,9 @@ for line in sys.stdin:
             )
             decisions.append((index, context, observation, value))
     while decisions:
-        output = predictor.predict_batch(
+        output = infer(
             [value["features"] for _, _, _, value in decisions],
         )
-        output = {name: value.numpy() for name, value in output.items()}
         deferred = []
         for row, (index, context, observation, value) in enumerate(decisions):
             numpy.random.seed(

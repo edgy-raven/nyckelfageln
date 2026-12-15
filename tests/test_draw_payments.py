@@ -7,8 +7,7 @@ import numpy
 import pytest
 import tensorflow as tf
 
-from log_dataset import replay_outcomes
-from model import joint_settlement, payment_scoring
+from model import joint_settlement, outcomes
 from tests import settlement_reference
 
 
@@ -48,22 +47,20 @@ def test_draws_charge_accepted_deposits_once(
         {"type": "end_kyoku"},
         {"type": "end_game"},
     ]
-    replay_outcomes.normalize_draw_payments(events)
+    outcomes.normalize_draw_payments(events)
     assert events[-3]["deltas"] == corrected
-    payment = replay_outcomes.terminal_payments(events)
-    payment_scoring.payment_classes(payment)
+    payment = outcomes.terminal_payments(events)
+    outcomes.payment_classes(payment)
     expected = numpy.array(corrected) - 1000 * numpy.bincount(
         accepted, minlength=4
     )
-    numpy.testing.assert_array_equal(
-        replay_outcomes.net_payments(payment)[:4], expected
-    )
-    assert replay_outcomes.net_payments(payment)[4] == 1000 * len(accepted)
-    replay_outcomes.normalize_draw_payments(events)
+    numpy.testing.assert_array_equal(outcomes.settlement(payment)[:4], expected)
+    assert outcomes.settlement(payment)[4] == 1000 * len(accepted)
+    outcomes.normalize_draw_payments(events)
     assert events[-3]["deltas"] == corrected
     events[-3]["deltas"][0] -= 100
     with pytest.raises(ValueError, match="Invalid native draw payment"):
-        replay_outcomes.normalize_draw_payments(events)
+        outcomes.normalize_draw_payments(events)
 
 
 def test_recorded_single_nagashi_is_supported_and_retains_honba_and_deposits():
@@ -74,9 +71,9 @@ def test_recorded_single_nagashi_is_supported_and_retains_honba_and_deposits():
     )["events"]
     starts = [row for row in events if row["type"] == "start_kyoku"]
     hand = events[: events.index(starts[1])]
-    replay_outcomes.normalize_draw_payments(hand)
-    payment = replay_outcomes.terminal_payments(hand)
-    ending = replay_outcomes.terminal_ending(hand)
+    outcomes.normalize_draw_payments(hand)
+    payment = outcomes.terminal_payments(hand)
+    ending = outcomes.terminal_ending(hand)
     public = {
         **settlement_reference.inputs(),
         "dealer": tf.constant([starts[0]["oya"]]),
@@ -90,7 +87,7 @@ def test_recorded_single_nagashi_is_supported_and_retains_honba_and_deposits():
         terms = joint_settlement.observed_terms(
             joint_settlement.payment_labels(
                 points=numpy.roll(payment, -actor, axis=(1, 2))[
-                    payment_scoring.PAYMENT_CELLS
+                    outcomes.PAYMENT_CELLS
                 ][None],
                 public=public,
                 ending_kind=tf.constant([ending["round_end_kind"]]),
@@ -104,8 +101,7 @@ def test_recorded_single_nagashi_is_supported_and_retains_honba_and_deposits():
         )
         assert numpy.isfinite(terms["payment_nll"])
     matching = (joint_settlement.SUPPORT[:, 0] == starts[0]["oya"]) & (
-        joint_settlement.TRANSFERS
-        == payment[payment_scoring.PAYMENT_CELLS][:36]
+        joint_settlement.TRANSFERS == payment[outcomes.PAYMENT_CELLS][:36]
     ).all(-1)
     assert matching.any()
     numpy.testing.assert_array_equal(joint_settlement.HONBA[matching], 0)
@@ -116,7 +112,7 @@ def test_recorded_single_nagashi_is_supported_and_retains_honba_and_deposits():
     assert starts[1]["kyotaku"] == starts[0]["kyotaku"] + 1
     numpy.testing.assert_array_equal(
         numpy.array(starts[1]["scores"]) - starts[0]["scores"],
-        replay_outcomes.net_payments(payment)[:4],
+        outcomes.settlement(payment)[:4],
     )
 
 
@@ -148,23 +144,23 @@ def test_every_nagashi_qualifier_set_preserves_native_net_payments():
                     "deltas": native_delta.tolist(),
                 },
             ]
-            replay_outcomes.normalize_draw_payments(events)
-            payment = replay_outcomes.terminal_payments(events)
+            outcomes.normalize_draw_payments(events)
+            payment = outcomes.terminal_payments(events)
             numpy.testing.assert_array_equal(payment[2], directed)
             numpy.testing.assert_array_equal(
-                replay_outcomes.net_payments(payment)[:4], native_delta
+                outcomes.settlement(payment)[:4], native_delta
             )
-            assert replay_outcomes.net_payments(payment)[4] == 1000
+            assert outcomes.settlement(payment)[4] == 1000
             archive_events = [
                 events[0],
                 *[{"type": "tsumo"}] * 70,
                 {"type": "ryukyoku", "deltas": delta.tolist()},
             ]
             numpy.testing.assert_array_equal(
-                replay_outcomes.terminal_payments(archive_events)[2], directed
+                outcomes.terminal_payments(archive_events)[2], directed
             )
-            payment_scoring.payment_classes(payment)
-            payments.append(payment[payment_scoring.PAYMENT_CELLS])
+            outcomes.payment_classes(payment)
+            payments.append(payment[outcomes.PAYMENT_CELLS])
             dealers.append(dealer)
     public = {
         name: tf.repeat(value, len(payments), axis=0)
@@ -186,7 +182,6 @@ def test_every_nagashi_qualifier_set_preserves_native_net_payments():
         mean=settlement_reference.complete_mean,
     )
     assert numpy.isfinite(terms["payment_nll"])
-    assert numpy.isfinite(terms["nagashi_loss"])
 
 
 def test_reasonless_zero_draw_does_not_turn_abort_into_nagashi():
@@ -198,11 +193,11 @@ def test_reasonless_zero_draw_does_not_turn_abort_into_nagashi():
         [{"type": "tsumo"}] * 70 + [{"type": "pon", "target": 0}],
     ):
         numpy.testing.assert_array_equal(
-            replay_outcomes.terminal_payments([start, *middle, draw]), 0
+            outcomes.terminal_payments([start, *middle, draw]), 0
         )
     for reason in ({}, {"reason": "abortive_draw"}):
         with pytest.raises(ValueError, match="Invalid non-nagashi"):
-            replay_outcomes.terminal_payments(
+            outcomes.terminal_payments(
                 [
                     start,
                     {**draw, **reason, "deltas": [12000, -4000, -4000, -4000]},

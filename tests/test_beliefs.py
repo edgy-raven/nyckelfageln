@@ -1,4 +1,4 @@
-"""Opponent counts obey public hand sizes and physical tile limits."""
+"""Expected concealed counts sum to each opponent's known hand size."""
 
 import numpy
 import tensorflow as tf
@@ -6,60 +6,32 @@ import tensorflow as tf
 from model import beliefs
 
 
-def test_bimodal_count_logits_converge_to_physical_hand_sizes():
-    # The old clipped Newton update oscillated between almost empty and
-    # overfull hands when the count head preferred zero or four copies.
-    features = {
-        "meld_tiles": tf.fill((1, 4, 4, 4), tf.constant(37, tf.int8)),
-        "known_unavailable_counts": tf.constant([[1] * 14 + [0] * 20], tf.int8),
-        "candidate_hand_red": tf.zeros((1, 16, 3), tf.int8),
-        "public_visible_red_counts": tf.zeros((1, 3), tf.int8),
-        "seat_wind": tf.constant([[0, 1, 2, 3]], tf.int8),
-        "prevailing_wind": tf.constant([0], tf.int8),
-        "dora_multiplicity": tf.one_hot([8], 34, dtype=tf.int8),
-    }
-    logits = tf.broadcast_to([0.0, -20.0, -20.0, -20.0, -5.0], (1, 3, 37, 5))
-    logits = beliefs.HeldCountMask()([logits, features])
-    projected = beliefs.CountProjection()([logits, features])
-    counts = tf.reduce_sum(
-        tf.nn.softmax(projected) * tf.range(5, dtype=tf.float32), -1
+def test_expected_counts_allocate_concealed_hand_sizes_with_gradients():
+    melds = tf.tensor_scatter_nd_update(
+        tf.fill((1, 4, 4, 4), tf.constant(37, tf.int8)),
+        [[0, 1, 0, tile] for tile in range(3)],
+        tf.constant([2, 2, 2], tf.int8),
     )
-    numpy.testing.assert_allclose(
-        tf.reduce_sum(counts, -1), [[13] * 3], atol=1e-4
-    )
-    _, available, _ = beliefs.held_count_context(features)
-    assert tf.reduce_max(tf.reduce_sum(counts, 1) - available) <= 1e-4
-
-
-def test_count_projection_when_preferred_tiles_exactly_fill_three_hands():
-    # The preferred ten types have 39 available ordinary copies. The
-    # separate hand/tile sweeps stall as their dual updates cancel.
     features = {
-        "meld_tiles": tf.fill((1, 4, 4, 4), tf.constant(37, tf.int8)),
+        "meld_tiles": melds,
         "known_unavailable_counts": tf.constant(
-            [[0] * 10 + [1] * 14 + [0] * 10], tf.int8
+            [[4, 3, 3] + [0] * 31], tf.int8
         ),
         "candidate_hand_red": tf.zeros((1, 16, 3), tf.int8),
         "public_visible_red_counts": tf.zeros((1, 3), tf.int8),
-        "seat_wind": tf.constant([[0, 1, 2, 3]], tf.int8),
-        "prevailing_wind": tf.constant([0], tf.int8),
-        "dora_multiplicity": tf.one_hot([15], 34, dtype=tf.int8),
     }
-    preference = tf.where(tf.range(37) < 10, 8.0, -8.0)
-    logits = tf.Variable(
-        tf.broadcast_to(
-            preference[:, None] * tf.range(5, dtype=tf.float32), (1, 3, 37, 5)
-        )
-    )
+    scores = tf.Variable(tf.zeros((1, 3, 37)))
     with tf.GradientTape() as tape:
-        masked = beliefs.HeldCountMask()([logits, features])
-        projected = beliefs.CountProjection()([masked, features])
-        probability = tf.nn.softmax(projected)
-        loss = -tf.math.log(probability[0, 1, 0, 1])
-    counts = tf.reduce_sum(probability * tf.range(5, dtype=tf.float32), -1)
-    _, available, size = beliefs.held_count_context(features)
-    numpy.testing.assert_allclose(tf.reduce_sum(counts, -1), size, atol=1e-4)
-    assert tf.reduce_max(tf.reduce_sum(counts, 1) - available) <= 1e-4
-    gradient = tape.gradient(loss, logits)
+        counts = beliefs.ExpectedCounts()([scores, features])
+        loss = tf.square(counts[0, 0, 1] - 1)
+    assert counts.shape == (1, 3, 37)
+    numpy.testing.assert_array_equal(counts[0, :, 0], 0)
+    numpy.testing.assert_allclose(
+        tf.reduce_sum(counts, -1), [[10, 13, 13]], atol=1e-5
+    )
+    assert numpy.all(counts >= 0)
+    # Fractional expectations, not categorical probabilities or rounded hands.
+    numpy.testing.assert_allclose(counts[0, :, 1], [10 / 36, 13 / 36, 13 / 36])
+    gradient = tape.gradient(loss, scores)
     assert numpy.isfinite(gradient).all()
     assert float(tf.linalg.norm(gradient)) > 0.1

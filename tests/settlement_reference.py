@@ -2,7 +2,7 @@
 
 import tensorflow as tf
 
-from model import joint_settlement, losses, payment_scoring
+from model import critic, joint_settlement, losses, payment_scoring
 
 
 def complete_mean(values, valid):
@@ -95,35 +95,7 @@ def expanded_terms(labels, outputs, mean=losses.mean_valid):
         ),
         axis=(1, 2),
     )
-    nagashi = (outputs["joint_support"][:, :, 1, None] == 4) & (
-        tf.bitwise.bitwise_and(
-            outputs["joint_support"][:, :, 4, None],
-            tf.bitwise.left_shift(
-                tf.ones(4, tf.int64), tf.range(4, dtype=tf.int64)
-            ),
-        )
-        > 0
-    )
-    targets = tf.reduce_any(same_transfer[..., None] & nagashi, axis=1)
-    predicted = tf.reduce_sum(
-        outputs["joint_probability"][..., None]
-        * tf.cast(nagashi[:, :, None], tf.float32),
-        axis=(1, 2),
-    )
-    return {
-        "nagashi_loss": mean(
-            tf.reduce_mean(
-                -tf.math.log(
-                    tf.maximum(
-                        tf.where(targets, predicted, 1.0 - predicted), 1e-30
-                    )
-                ),
-                -1,
-            ),
-            supported,
-        ),
-        "payment_nll": mean(-log_likelihood, supported),
-    }
+    return {"payment_nll": mean(-log_likelihood, supported)}
 
 
 def inputs():
@@ -151,3 +123,43 @@ def inputs():
         "deposit_allowed": tf.constant([[True, True, False, True]]),
         "deposit_logits": tf.zeros((1, len(joint_settlement.EVENTS), 16)),
     }
+
+
+def critic_example():
+    public = inputs()
+    state = tf.concat(
+        [
+            tf.fill((1, 12), 0.25),
+            tf.fill((1, 408), 0.5),
+            tf.fill((1, 111), 0.2),
+            tf.ones((1, 60)),
+            tf.zeros((1, critic.PREDICTED_TAIL_WIDTH)),
+            tf.ones((1, 32)),
+            tf.ones((1, 512)),
+            tf.zeros((1, 3)),
+            tf.constant([[1.0, 1.0] + [0.0] * 59]),
+        ],
+        -1,
+    )
+    public.update(
+        state=state,
+        opened=tf.zeros((1, 4), tf.bool),
+        public_fu=tf.zeros((1, 4), tf.int32),
+        public_bonus=tf.zeros((1, 4), tf.int32),
+        yakuman_allowed=tf.ones((1, 4), tf.bool),
+        immediate_event_legal=tf.ones((1, 60), tf.bool),
+        resolved_deposits=tf.zeros((1, 4), tf.bool),
+        immediate_bank_legal=tf.broadcast_to(
+            tf.range(16)[None, None] == 0, [1, 60, 16]
+        ),
+        scores=tf.fill((1, 4), 25000.0),
+        pot=tf.zeros(1),
+        honba=tf.zeros(1),
+    )
+    layer = critic.PaymentCritic(
+        belief_offset=0,
+        player_width=8,
+        engineered_width=0,
+    )
+    layer.distributions(public)
+    return layer, public

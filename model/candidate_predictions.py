@@ -14,11 +14,18 @@ def predict(
     )(
         tf.keras.layers.Dense(
             128, activation="gelu", dtype="float32", name="route_hidden"
-        )(tf.keras.layers.Concatenate(dtype="float32")([candidates, evidence]))
+        )(
+            tf.keras.layers.Concatenate(dtype="float32")(
+                [candidates, evidence[:, :89]]
+            )
+        )
     )
     route = RouteMask(dtype="float32")([raw_route, inputs, selected])
     return {
         "route_affinity_logits": route,
+        "route_constraint_loss": losses.ConstraintLoss(
+            binary=True, dtype="float32"
+        )([raw_route, route, selected[:, 0]]),
         "candidate_ron_logits": RonRisk(dtype="float32")(
             [eligibility_logits, wait_logits, inputs, selected]
         ),
@@ -106,10 +113,8 @@ def ron_risk_labels(labels, selected, structure):
     return risk & ~tf.reduce_all(risk, axis=1)[:, None], legal >= 0
 
 
-def loss_terms(*, features, labels, outputs, valid, mean=losses.mean_valid):
+def loss_terms(features, labels, outputs, mean=losses.mean_valid):
     selected = outputs["selected"]
-    candidate_valid = tf.cast(tf.gather(valid, selected[:, 0]), tf.bool)
-    candidate_valid = candidate_valid[:, None]
     hand_indices = actions.candidate_hand_indices(features)
     affinity = tf.cast(
         tf.gather_nd(
@@ -131,21 +136,25 @@ def loss_terms(*, features, labels, outputs, valid, mean=losses.mean_valid):
         -1.0,
         affinity,
     )
-    risk, ron_known = ron_risk_labels(labels, selected, outputs["structure"])
-    discard = actions.discard_decisions(features, selected)
-    return {
-        "route_affinity_loss": mean(
+    terms = {
+        "route_affinity_loss": losses.candidate_mean(
             tf.nn.sigmoid_cross_entropy_with_logits(
                 labels=tf.maximum(affinity, 0.0),
                 logits=outputs["route_affinity_logits"],
             ),
-            candidate_valid & (affinity >= 0),
-        ),
-        "candidate_ron_loss": mean(
-            tf.nn.sigmoid_cross_entropy_with_logits(
-                labels=tf.cast(risk, tf.float32),
-                logits=outputs["candidate_ron_logits"],
-            ),
-            candidate_valid & ron_known & discard[:, None],
+            affinity >= 0,
+            selected[:, 0],
+            mean=mean,
         ),
     }
+    risk, known = ron_risk_labels(labels, selected, outputs["structure"])
+    terms["candidate_ron_loss"] = losses.candidate_mean(
+        tf.nn.sigmoid_cross_entropy_with_logits(
+            labels=tf.cast(risk, tf.float32),
+            logits=outputs["candidate_ron_logits"],
+        ),
+        known & actions.discard_decisions(features, selected)[:, None],
+        selected[:, 0],
+        mean=mean,
+    )
+    return terms

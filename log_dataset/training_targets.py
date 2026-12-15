@@ -11,11 +11,10 @@ from log_dataset import (
     features,
     records,
     replay,
-    replay_outcomes,
     scoring,
     shanten,
 )
-from model import payment_scoring
+from model import outcomes
 
 
 def ron_labels(state, actor, phase):
@@ -237,12 +236,10 @@ def round_targets(state, events, indices=None):
                 if candidates:
                     best = max(candidates, key=lambda value: value["points"])
                     completion[index, actor, mode] = best["yaku"]
-                    completion_score[index, actor, mode] = (
-                        payment_scoring.score_class(
-                            best["han"],
-                            best["fu"],
-                            best["yakuman"],
-                        )
+                    completion_score[index, actor, mode] = outcomes.score_class(
+                        best["han"],
+                        best["fu"],
+                        best["yakuman"],
                     )
         if event["type"] == "hora":
             ready[index, event["actor"]] = True
@@ -262,8 +259,8 @@ def round_targets(state, events, indices=None):
     return {
         "completion": completion[following, numpy.arange(4)],
         "completion_score": completion_score[following, numpy.arange(4)],
-        "payments": replay_outcomes.terminal_payments(events),
-        **replay_outcomes.terminal_ending(events),
+        "payments": outcomes.terminal_payments(events),
+        **outcomes.terminal_ending(events),
     }
 
 
@@ -357,7 +354,7 @@ def attach(observation, state, index, *, affinity=None):
         if affinity is None
         else affinity
     )
-    observation.terminal_payment = replay_outcomes.relative_payments(
+    observation.terminal_payment = outcomes.relative_payments(
         state.targets["payments"], actor, state.accepted
     )
     observation.round_end_kind = state.targets["round_end_kind"]

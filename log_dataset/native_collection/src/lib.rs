@@ -3,8 +3,10 @@ mod candidate;
 mod collector;
 mod features;
 mod history;
+#[cfg(test)]
 mod nyanten;
 mod packed;
+mod riichi_prior;
 mod schema;
 mod scoring;
 #[cfg(test)]
@@ -86,11 +88,7 @@ fn _native_collection(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
     m.add("INPUTS", inputs)?;
     m.add_function(wrap_pyfunction!(scoring::score_hand, m)?)?;
-    m.add_function(wrap_pyfunction!(nyanten::shanten, m)?)?;
-    m.add_function(wrap_pyfunction!(nyanten::shanten_families, m)?)?;
-    m.add_function(wrap_pyfunction!(nyanten::yaku_shanten, m)?)?;
-    m.add_function(wrap_pyfunction!(nyanten::improving_tiles, m)?)?;
-    m.add_function(wrap_pyfunction!(nyanten::tenpai_routes, m)?)?;
+    m.add_function(wrap_pyfunction!(riichi_prior::legacy_prior, m)?)?;
     m.add_class::<FeatureReplay>()?;
     m.add_class::<collector::NativeCollector>()?;
     m.add_class::<collector::NativeRoot>()?;

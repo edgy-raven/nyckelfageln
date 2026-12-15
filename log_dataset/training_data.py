@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import multiprocessing
+import os
 import pathlib
 import shutil
 import time
@@ -18,12 +19,13 @@ from log_dataset import (
     _native_collection,
     afk,
     archives,
+    boundary_outcomes,
     records,
     replay,
-    replay_outcomes,
     scoring,
+    shanten,
 )
-from model import critic, joint_settlement, payment_scoring
+from model import critic, joint_settlement, outcomes, payment_scoring
 
 AUXILIARY = {
     "bonus": [24],
@@ -106,6 +108,7 @@ def decode_batch(parsed):
                 ending_kind=labels["round_end_kind"],
                 ending_source=labels["round_end_source"],
                 ending_tenpai=labels["round_end_tenpai"],
+                boundary_event=labels["boundary_event"],
             ),
         }
     )
@@ -258,7 +261,7 @@ def process_shard(task):
             if raw.startswith(b"\x1f\x8b"):
                 raw = gzip.decompress(raw)
             events = [json.loads(line) for line in raw.splitlines()]
-            replay_outcomes.normalize_recorded_endings(events)
+            outcomes.normalize_recorded_endings(events)
             seats = events[0]["player_ranks"]["retained_seats"]
             if not seats:
                 continue
@@ -320,11 +323,197 @@ def dataset(root, partition, batch_size, *, rank=0, replicas=1, seed=None):
         )
         for row in summary["shard_manifest"][rank::replicas]
     ]
-    stream = tf.data.Dataset.from_tensor_slices(paths)
+    threat_directory = os.environ.get("NYCK_THREAT_BACKFILL")
+    if threat_directory:
+        threat_root = pathlib.Path(threat_directory)
+        receipt = json.loads((threat_root / "complete.json").read_text())
+        summary_hash = hashlib.sha256(
+            (pathlib.Path(root) / "dataset_summary.json").read_bytes()
+        ).hexdigest()
+        if receipt["dataset_summary_sha256"] != summary_hash:
+            raise ValueError("Threat sidecar belongs to another dataset")
+        files = {row["source"]: row for row in receipt["files"]}
+        if not all(pathlib.Path(path).name in files for path in paths):
+            raise ValueError("Threat sidecar does not cover this split")
+        fragments = []
+        for value in (0, 1):
+            fragment = tf.train.Example()
+            fragment.features.feature[
+                records.THREAT_FIELD
+            ].int64_list.value.append(value)
+            fragments.append(fragment.SerializeToString())
+        threat_fragments = tf.constant(fragments)
+        threat_paths = tf.lookup.StaticHashTable(
+            tf.lookup.KeyValueTensorInitializer(
+                tf.constant(paths),
+                tf.constant(
+                    [
+                        str(threat_root / files[pathlib.Path(p).name]["path"])
+                        for p in paths
+                    ]
+                ),
+            ),
+            "",
+        )
+        threat_counts = tf.lookup.StaticHashTable(
+            tf.lookup.KeyValueTensorInitializer(
+                tf.constant(paths),
+                tf.constant(
+                    [files[pathlib.Path(p).name]["records"] for p in paths],
+                    dtype=tf.int64,
+                ),
+            ),
+            -1,
+        )
+
+    def read_records(path):
+        raw = tf.data.TFRecordDataset(path, compression_type="GZIP")
+        if not threat_directory:
+            return raw
+        count = threat_counts.lookup(path)
+        threats = tf.io.decode_raw(
+            tf.io.read_file(threat_paths.lookup(path)), tf.uint8
+        )
+        with tf.control_dependencies(
+            [
+                tf.debugging.assert_equal(
+                    tf.size(threats, out_type=tf.int64), count
+                )
+            ]
+        ):
+            labels = tf.data.Dataset.from_tensor_slices(threats)
+        raw = raw.apply(tf.data.experimental.assert_cardinality(count))
+
+        def attach_threat(examples, flags):
+            tf.debugging.assert_equal(tf.size(examples), tf.size(flags))
+            return tf.strings.join(
+                [
+                    examples,
+                    tf.gather(threat_fragments, tf.cast(flags, tf.int32)),
+                ]
+            )
+
+        return (
+            tf.data.Dataset.zip((raw.batch(1024), labels.batch(1024)))
+            .map(attach_threat)
+            .unbatch()
+        )
+
+    boundary_directory = os.environ.get("NYCK_BOUNDARY_LABELS")
+    if boundary_directory:
+        directory = pathlib.Path(boundary_directory)
+        receipt = json.loads((directory / "complete.json").read_text())
+        summary_hash = hashlib.sha256(
+            (pathlib.Path(root) / "dataset_summary.json").read_bytes()
+        ).hexdigest()
+        if receipt["dataset_summary_sha256"] != summary_hash:
+            raise ValueError("Boundary sidecar belongs to another dataset")
+        if receipt["events"] != [list(e) for e in boundary_outcomes.EVENTS]:
+            raise ValueError("Boundary sidecar event contract differs")
+        files = {row["path"]: row for row in receipt["files"]}
+        boundary_paths = [
+            str(
+                directory
+                / pathlib.Path(path).name.replace(
+                    ".tfrecord.gz", ".boundary.bin"
+                )
+            )
+            for path in paths
+        ]
+        counts = [
+            files[pathlib.Path(path).name]["records"] for path in boundary_paths
+        ]
+        exclusions = {}
+        censoring_directory = os.environ.get("NYCK_BOUNDARY_CENSORING")
+        if censoring_directory:
+            censoring = json.loads(
+                (
+                    pathlib.Path(censoring_directory) / "complete.json"
+                ).read_text()
+            )
+            boundary_hash = hashlib.sha256(
+                (directory / "complete.json").read_bytes()
+            ).hexdigest()
+            if (
+                censoring["dataset_summary_sha256"] != summary_hash
+                or censoring["boundary_complete_sha256"] != boundary_hash
+            ):
+                raise ValueError("Censoring receipt belongs to another dataset")
+            exclusions = {
+                row["path"]: row["excluded_offsets"]
+                for row in censoring["files"]
+            }
+        excluded_offsets = [
+            numpy.asarray(
+                exclusions.get(pathlib.Path(path).name, []), numpy.int64
+            ).tobytes()
+            for path in paths
+        ]
+        stream = tf.data.Dataset.from_tensor_slices(
+            (paths, boundary_paths, counts, excluded_offsets)
+        )
+        fragments = []
+        for value in range(1 + len(boundary_outcomes.EVENTS)):
+            fragment = tf.train.Example()
+            fragment.features.feature[
+                records.BOUNDARY_FIELD
+            ].int64_list.value.append(value)
+            fragments.append(fragment.SerializeToString())
+        fragments = tf.constant(fragments)
+
+        def read(path, boundary_path, count, excluded):
+            values = tf.io.decode_raw(tf.io.read_file(boundary_path), tf.uint8)
+            excluded = tf.io.decode_raw(excluded, tf.int64)
+            with tf.control_dependencies(
+                [tf.debugging.assert_equal(tf.size(values), count)]
+            ):
+                labels = tf.data.Dataset.from_tensor_slices(values)
+            raw = read_records(path)
+            raw = raw.apply(
+                tf.data.experimental.assert_cardinality(
+                    tf.cast(count, tf.int64)
+                )
+            )
+
+            def attach(batch_index, pair):
+                raw, labels = pair
+                with tf.control_dependencies(
+                    [tf.debugging.assert_equal(tf.size(raw), tf.size(labels))]
+                ):
+                    indices = batch_index * 1024 + tf.range(
+                        tf.size(raw, out_type=tf.int64), dtype=tf.int64
+                    )
+                    keep = ~tf.reduce_any(
+                        indices[:, None] == excluded[None], axis=-1
+                    )
+                    return tf.strings.join(
+                        [
+                            tf.boolean_mask(raw, keep),
+                            tf.gather(
+                                fragments,
+                                tf.cast(
+                                    tf.boolean_mask(labels, keep), tf.int32
+                                ),
+                            ),
+                        ]
+                    )
+
+            return (
+                tf.data.Dataset.zip((raw.batch(1024), labels.batch(1024)))
+                .enumerate()
+                .map(attach)
+                .unbatch()
+            )
+
+    else:
+        stream = tf.data.Dataset.from_tensor_slices(paths)
+
+        read = read_records
+
     if seed is not None:
         stream = stream.shuffle(len(paths), seed=seed)
     stream = stream.interleave(
-        lambda path: tf.data.TFRecordDataset(path, compression_type="GZIP"),
+        read,
         cycle_length=min(8, len(paths)),
         block_length=1,
         num_parallel_calls=min(8, len(paths)),
@@ -409,6 +598,7 @@ def run(args):
             (index, str(root), tuple(games[start : start + 32]))
             for index, start in enumerate(range(0, len(games), 32))
         ]
+        shanten.native()
         started = time.monotonic()
         results = []
         with concurrent.futures.ProcessPoolExecutor(

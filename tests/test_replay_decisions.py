@@ -6,7 +6,7 @@ import pathlib
 import pytest
 import riichienv
 
-from log_dataset import replay, root_states
+from log_dataset import replay
 
 
 def test_dama_keeps_its_discard_and_riichi_keeps_only_optional_actions():
@@ -80,11 +80,10 @@ def test_own_kan_has_no_phantom_self_win_before_the_rinshan_draw():
         if phase == "WIN"
     ] == [(86, 0), (121, 0), (141, 2)]
     observations = list(replay.Replay("own-kan", events).observations())
-    roots = root_states.prepare_hand("own-kan", events)
-    assert set(roots) == {
+    decisions = {
         (row.decision_index, row.actor, int(row.features["decision_phase"]))
         for row in observations
     }
     # The former extra WIN row is now the actual post-rinshan discard.
-    assert (86, 0, 0) in roots
-    assert (86, 0, 4) not in roots
+    assert (86, 0, 0) in decisions
+    assert (86, 0, 4) not in decisions

@@ -5,7 +5,7 @@ import math
 import tensorflow as tf
 
 from log_dataset import call_states
-from model import actions, head_features, input_features
+from model import actions, head_features, input_features, river_attention
 
 HAND_BATCH_BUCKET = 512
 # Deterministic scoring constraints bypass learned projections.
@@ -13,6 +13,7 @@ SCORING_INPUTS = frozenset(
     {
         "public_bonus",
         "candidate_fu",
+        "rb1_riichi",
     }
 )
 CANDIDATE_SCORING_INPUTS = frozenset(
@@ -192,18 +193,21 @@ class HandBank(tf.keras.layers.Layer):
         selected = tf.where(inputs["candidate_hand_valid"] > 0)
         # GatherNd has no int8 GPU kernel. Cast before selecting so the
         # full candidate bank does not take a round trip through the host.
-        counts = tf.gather_nd(
-            tf.cast(inputs["candidate_hand_counts"], tf.int32), selected
+        counts = input_features.gather(
+            tf.cast(inputs["candidate_hand_counts"], tf.int32),
+            selected,
+            nd=True,
         )
         red = tf.linalg.matmul(
-            tf.gather_nd(
+            input_features.gather(
                 tf.cast(inputs["candidate_hand_red"], self.compute_dtype),
                 selected,
+                nd=True,
             ),
             tf.one_hot([4, 13, 22], 34, dtype=self.compute_dtype),
         )
-        melds = tf.gather_nd(
-            tf.cast(inputs["candidate_melds"], tf.int32), selected
+        melds = input_features.gather(
+            tf.cast(inputs["candidate_melds"], tf.int32), selected, nd=True
         )
         # Exact raw keys include suit identity: tile embeddings differ by suit.
         # Only the integer deduplication runs on CPU; encodings stay on device.
@@ -243,7 +247,9 @@ class HandBank(tf.keras.layers.Layer):
                 red[..., None],
                 tf.cast(melds, self.compute_dtype),
                 tf.cast(
-                    tf.gather(inputs["tile_embedding"], selected[:, 0]),
+                    input_features.gather(
+                        inputs["tile_embedding"], selected[:, 0]
+                    ),
                     self.compute_dtype,
                 ),
             ],
@@ -303,55 +309,14 @@ class HandBank(tf.keras.layers.Layer):
 
 
 @tf.keras.utils.register_keras_serializable(package="nejimakidori")
-class RiverAttention(tf.keras.layers.Layer):
-    """Attend across observed opponent seats and riichi segments."""
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.position = tf.keras.layers.Embedding(
-            64, 64, dtype=self.dtype_policy
-        )
-        self.seat = tf.keras.layers.Embedding(3, 64, dtype=self.dtype_policy)
-        self.attention = tf.keras.layers.MultiHeadAttention(
-            num_heads=4, key_dim=16, dtype=self.dtype_policy
-        )
-        self.correction = tf.keras.layers.Dense(
-            64,
-            use_bias=False,
-            kernel_initializer="zeros",
-            dtype=self.dtype_policy,
-        )
-
-    def build(self, input_shape):
-        self.position.build((192,))
-        self.seat.build((192,))
-        self.attention.build((None, 192, 64), (None, 192, 64))
-        self.correction.build((None, 192, 64))
-        super().build(input_shape)
-
-    def call(self, values, mask):
-        events = tf.reshape(values, (-1, 192, 64))
-        observed = tf.reshape(mask > 0, (-1, 192))
-        tokens = (
-            events
-            + self.position(tf.range(192) % 64)[None]
-            + self.seat(tf.range(192) // 64)[None]
-        )
-        update = self.attention(
-            tokens,
-            tokens,
-            attention_mask=observed[:, :, None] & observed[:, None, :],
-        )
-        return values + tf.reshape(self.correction(update), (-1, 32, 64)) * mask
-
-
-@tf.keras.utils.register_keras_serializable(package="nejimakidori")
 class RiverEncoding(tf.keras.layers.Layer):
     """Encode separately padded pre/post-riichi rivers with shared weights."""
 
     def __init__(self, **kwargs):
         super().__init__(**{**kwargs, "autocast": False})
-        self.event_attention = RiverAttention(dtype=self.dtype_policy)
+        self.event_attention = river_attention.RiverAttention(
+            dtype=self.dtype_policy
+        )
         self.fields = tuple(
             name.removeprefix("river_pre_")
             for name in input_features.NEURAL_INPUTS
@@ -500,10 +465,11 @@ class RiverEncoding(tf.keras.layers.Layer):
         encoded = self.projection(
             tf.concat([tf.reshape(values, (-1, 32 * 64)), maximum], axis=-1)
         ) * tf.cast(occupied, self.compute_dtype)
-        return (
+        result = (
             tf.reshape(encoded, (-1, 384)),
             tf.reshape(local, (-1, 3, 256)),
         )
+        return result
 
 
 @tf.keras.utils.register_keras_serializable(package="nejimakidori")
@@ -529,8 +495,8 @@ class DecisionCandidates(tf.keras.layers.Layer):
     def call(self, values):
         inputs, bank, board = values
         batch = tf.shape(board)[0]
-        local_ids = tf.constant(actions.LOCAL_ACTION_IDS)
-        indices = tf.gather(
+        local_ids = tf.constant(list(range(112)) + list(range(260, 295)))
+        indices = input_features.gather(
             actions.candidate_hand_indices(inputs), local_ids, axis=1
         )
         cuts = tf.broadcast_to(tf.range(37)[None], (batch, 37))
@@ -584,7 +550,7 @@ class DecisionCandidates(tf.keras.layers.Layer):
             [
                 discard_progress[..., 2:],
                 tf.reshape(
-                    tf.gather(
+                    input_features.gather(
                         inputs["action_win_value_range"], scoring_rows, axis=1
                     )[:, :, None]
                     * open_axis[..., None, None],
@@ -592,7 +558,7 @@ class DecisionCandidates(tf.keras.layers.Layer):
                 ),
                 tf.cast(
                     tf.reshape(
-                        tf.gather(
+                        input_features.gather(
                             inputs["action_win_value_valid"],
                             scoring_rows,
                             axis=1,
@@ -603,13 +569,13 @@ class DecisionCandidates(tf.keras.layers.Layer):
                     tf.float32,
                 ),
                 tf.cast(
-                    tf.gather(
+                    input_features.gather(
                         inputs["action_value_eligible"], scoring_rows, axis=1
                     )[..., None],
                     tf.float32,
                 ),
                 tf.cast(
-                    tf.gather(
+                    input_features.gather(
                         inputs["action_open_yaku_restricted"],
                         scoring_rows,
                         axis=1,
@@ -619,8 +585,28 @@ class DecisionCandidates(tf.keras.layers.Layer):
             ],
             axis=-1,
         )
+        masks = actions.legal_choices(inputs)
         local_selected = tf.cast(
-            tf.where(actions.local_candidate_mask(inputs)), tf.int32
+            tf.where(
+                tf.concat(
+                    [
+                        masks["discard_policy_logits"],
+                        masks["riichi_policy_logits"],
+                        masks["response_policy_logits"][:, :1]
+                        | (inputs["decision_phase"][:, None] == 4),
+                        tf.concat(
+                            [
+                                masks["kan_action_logits"][:, :1]
+                                | (inputs["decision_phase"][:, None] == 4),
+                                masks["kan_action_logits"][:, 1:],
+                            ],
+                            axis=1,
+                        ),
+                    ],
+                    axis=1,
+                )
+            ),
+            tf.int32,
         )
         selected = tf.stack(
             [local_selected[:, 0], tf.gather(local_ids, local_selected[:, 1])],
@@ -646,7 +632,7 @@ class DecisionCandidates(tf.keras.layers.Layer):
                             cut_progress[:, :2],
                             input_features.tile_features(
                                 tf.gather_nd(tiles, local_selected),
-                                tf.gather(
+                                input_features.gather(
                                     inputs["tile_embedding"], selected[:, 0]
                                 ),
                             ),
@@ -690,18 +676,19 @@ def board_stack(hidden, prefix):
     hidden = tf.keras.layers.Dense(
         512, activation="gelu", name=f"{prefix}_fusion", dtype="mixed_bfloat16"
     )(hidden)
-    for block in range(3):
+    depth, width = (2, 768) if prefix == "actor_board" else (6, 336)
+    for block in range(depth):
         residual = tf.keras.layers.LayerNormalization(
             name=f"{prefix}_block_{block}_norm", dtype="mixed_bfloat16"
         )(hidden)
         residual = tf.keras.layers.Dense(
-            576,
+            width,
             activation="gelu",
             name=f"{prefix}_block_{block}_expand",
             dtype="mixed_bfloat16",
         )(residual)
         residual = tf.keras.layers.Dense(
-            576,
+            width,
             activation="gelu",
             name=f"{prefix}_block_{block}_hidden",
             dtype="mixed_bfloat16",
@@ -735,9 +722,10 @@ def encode_inputs():
     neural = input_features.NeuralFeatures(
         name="neural_features", dtype="float32"
     )(inputs)
-    rivers, critic_rivers = RiverEncoding(
-        name="river_encoder", dtype="mixed_bfloat16"
-    )(neural)
+    river_outputs = RiverEncoding(name="river_encoder", dtype="mixed_bfloat16")(
+        neural
+    )
+    rivers, critic_rivers = river_outputs[:2]
     context = TableContext(name="table_context", dtype="mixed_bfloat16")(
         tf.keras.layers.Concatenate(dtype="mixed_bfloat16")(
             [
@@ -756,7 +744,8 @@ def encode_inputs():
     joint = tf.keras.layers.Concatenate(dtype="mixed_bfloat16")(
         [context, bank[:, 0]]
     )
-    actor_board = board_stack(tf.keras.ops.stop_gradient(joint), "actor_board")
+    actor_input = tf.keras.ops.stop_gradient(joint)
+    actor_board = board_stack(actor_input, "actor_board")
     hidden = board_stack(joint, "board")
     candidates, selected, structure = DecisionCandidates(
         name="decision_candidates", dtype="mixed_bfloat16"

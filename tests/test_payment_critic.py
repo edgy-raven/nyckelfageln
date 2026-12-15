@@ -9,8 +9,8 @@ import pytest
 import riichienv
 import tensorflow as tf
 
-from log_dataset import _native_collection, replay_outcomes, scoring
-from model import joint_settlement, payment_scoring
+from log_dataset import _native_collection, scoring
+from model import joint_settlement, outcomes, payment_scoring
 from tests import settlement_reference
 
 
@@ -38,16 +38,16 @@ def test_score_states_are_canonical_and_respect_win_methods():
         (26, 30, (13, 0)),
     ):
         assert (
-            payment_scoring.SCORES[payment_scoring.score_class(han, fu, False)]
+            payment_scoring.SCORES[outcomes.score_class(han, fu, False)]
             == target
         )
-    assert payment_scoring.SCORES[payment_scoring.score_class(26, 0, True)] == (
+    assert payment_scoring.SCORES[outcomes.score_class(26, 0, True)] == (
         0,
         2,
     )
     for han, fu in ((1, 20), (1, 25), (1, 120), (2, 120)):
         with pytest.raises(ValueError):
-            payment_scoring.score_class(han, fu, False)
+            outcomes.score_class(han, fu, False)
     legal = payment_scoring.LEGAL_SCORE_STATES.reshape(4, 129, 3, -1)
     for score, ron, tsumo in (
         ((2, 20), False, True),
@@ -212,7 +212,7 @@ def test_pao_records_and_stacked_split_claims_have_exact_settlement_support():
                 records.append(events)
     for events in records:
         start = next(row for row in events if row["type"] == "start_kyoku")
-        payment = replay_outcomes.terminal_payments(events)
+        payment = outcomes.terminal_payments(events)
         public = {
             **settlement_reference.inputs(),
             "dealer": tf.constant([start["oya"]]),
@@ -222,17 +222,13 @@ def test_pao_records_and_stacked_split_claims_have_exact_settlement_support():
         }
         terms = joint_settlement.observed_terms(
             joint_settlement.payment_labels(
-                points=payment[payment_scoring.PAYMENT_CELLS][None],
+                points=payment[outcomes.PAYMENT_CELLS][None],
                 public=public,
                 ending_kind=tf.constant(
-                    [replay_outcomes.terminal_ending(events)["round_end_kind"]]
+                    [outcomes.terminal_ending(events)["round_end_kind"]]
                 ),
                 ending_source=tf.constant(
-                    [
-                        replay_outcomes.terminal_ending(events)[
-                            "round_end_source"
-                        ]
-                    ]
+                    [outcomes.terminal_ending(events)["round_end_source"]]
                 ),
                 ending_tenpai=tf.zeros((1, 4), tf.int8),
             ),
@@ -254,7 +250,7 @@ def test_pao_records_and_stacked_split_claims_have_exact_settlement_support():
             & (joint_settlement.SUPPORT[:, 5] == event)
             & (
                 joint_settlement.TRANSFERS
-                == payment[payment_scoring.PAYMENT_CELLS][:36]
+                == payment[outcomes.PAYMENT_CELLS][:36]
             ).all(-1)
         )
         assert matching.any()

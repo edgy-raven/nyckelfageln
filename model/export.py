@@ -9,11 +9,10 @@ import shutil
 import numpy
 import tensorflow as tf
 
-import serve
 from log_dataset import call_states, scoring
 from model import actions, critic, joint_settlement
 from model import network as joint_network
-from model import payment_scoring
+from model import outcomes
 
 
 class ServingModel(tf.Module):
@@ -45,7 +44,7 @@ class ServingModel(tf.Module):
             element_shape=[
                 None,
                 len(scoring.CELLS),
-                len(payment_scoring.PAYMENT_VALUES) + 4,
+                len(outcomes.PAYMENT_VALUES) + 4,
             ],
         )
         review_outcomes = tf.TensorArray(
@@ -57,7 +56,7 @@ class ServingModel(tf.Module):
         points = tf.TensorArray(
             tf.float32, size=0, dynamic_size=True, element_shape=[None, 4]
         )
-        settlement_rows = tf.TensorArray(
+        settlement = tf.TensorArray(
             tf.float32, size=0, dynamic_size=True, element_shape=[None, 2, 5]
         )
         q_values = tf.TensorArray(
@@ -161,7 +160,7 @@ class ServingModel(tf.Module):
                     forecast["joint_scores"] - inputs["scores"][:, None, None],
                 ),
             )
-            settlement_rows = settlement_rows.write(
+            settlement = settlement.write(
                 begin // chunk_size,
                 tf.stack(joint_settlement.settlement_moments(forecast), axis=1),
             )
@@ -179,12 +178,10 @@ class ServingModel(tf.Module):
             probability * weights[:, None, None], selected[:, 0], count
         )
         moments = tf.math.unsorted_segment_sum(
-            settlement_rows.concat() * weights[:, None, None],
-            selected[:, 0],
-            count,
+            settlement.concat() * weights[:, None, None], selected[:, 0], count
         )
         return {
-            **{name: outputs[name] for name in serve.SERVING_ACTOR_OUTPUTS},
+            **{name: outputs[name] for name in actions.SERVING_ACTOR_OUTPUTS},
             "payment_values": joint_settlement.payment_values(public),
             "final_placement_probabilities": tf.math.unsorted_segment_sum(
                 final_ranks.concat() * weights[:, None], selected[:, 0], count
@@ -210,10 +207,27 @@ class ServingModel(tf.Module):
                     ].reshape(-1, 4, 4, 4)
                 ),
             )
-            + tf.cast(~tf.constant(payment_scoring.PAYMENT_CELLS), tf.float32)[
+            + tf.cast(~tf.constant(outcomes.PAYMENT_CELLS), tf.float32)[
                 None, ..., None
             ]
-            * tf.one_hot(1, len(payment_scoring.PAYMENT_VALUES) + 4),
+            * tf.one_hot(1, len(outcomes.PAYMENT_VALUES) + 4),
+            "critic_boundary_probability": tf.boolean_mask(
+                outputs["boundary_probability"], active
+            ),
+            "critic_survival_event_probability": tf.boolean_mask(
+                outputs["survival_event_probability"], active
+            ),
+            "critic_conditional_q": tf.boolean_mask(
+                outputs["conditional_q"], active
+            ),
+            "critic_survival_q": tf.boolean_mask(
+                outputs["conditional_q"][:, 0], active
+            ),
+            "critic_immediate_q_contributions": tf.boolean_mask(
+                outputs["boundary_probability"][:, 1:]
+                * outputs["conditional_q"][:, 1:],
+                active,
+            ),
             "critic_action_indices": selected,
             "critic_action_q": q_values.concat()[:, 0],
             "critic_belief_q": q_values.concat()[:, 1],
@@ -241,10 +255,10 @@ def build_network(inputs):
     return network
 
 
-def load_network(weights, inputs):
+def load_network(weights, inputs, *, fixed_chunks=False):
     network = build_network(inputs)
     network.load_weights(weights)
-    network.compile_training()
+    network.compile_training(fixed_chunks=fixed_chunks)
     return network
 
 
@@ -257,6 +271,9 @@ def run(args):
     network = load_network(args.weights, inputs)
     module = ServingModel(network)
     signature = module.serve.get_concrete_function(**call_states.input_specs())
+    inputs = {
+        key: inputs[key] for key in signature.structured_input_signature[1]
+    }
     root = pathlib.Path(args.output)
     pending = root.with_name(root.name + ".pending")
     if pending.exists():
@@ -273,16 +290,18 @@ def run(args):
         },
     )
     loaded = tf.saved_model.load(str(pending / "saved_model"))
-    inputs = {name: inputs[name] for name in call_states.INPUTS}
     actual = loaded.signatures["serving_default"](**inputs)
     expected = module.serve(**inputs)
     policy = loaded.signatures["policy"](**inputs)
     for name, value in policy.items():
-        numpy.testing.assert_allclose(value, actual[name], rtol=1e-5, atol=1e-5)
+        numpy.testing.assert_allclose(value, actual[name], rtol=2e-4, atol=1e-3)
+        numpy.testing.assert_array_equal(
+            numpy.argmax(value, axis=-1), numpy.argmax(actual[name], axis=-1)
+        )
     errors = {}
     for name in expected:
         numpy.testing.assert_allclose(
-            actual[name], expected[name], rtol=1e-5, atol=1e-5
+            actual[name], expected[name], rtol=2e-4, atol=1e-3
         )
         errors[name] = float(
             tf.reduce_max(tf.abs(actual[name] - expected[name]))

@@ -1,5 +1,5 @@
 //! Typed engine snapshots for the shared C++ feature calculator.
-use crate::{candidate, history::PublicHistory, packed::Row, scoring};
+use crate::{candidate, history::PublicHistory, packed::Row, riichi_prior, scoring};
 use riichienv_core::{
     action::ActionType,
     observation::Observation,
@@ -523,6 +523,19 @@ pub fn pack(
             &mut ctx as *mut _ as *mut std::ffi::c_void,
             score,
         );
+    }
+    if phase == 3 && legal.riichi.iter().any(|&choice| choice != 0) {
+        let tiles: Vec<u8> = obs.hands[actor].iter().map(|&tile| tile as u8).collect();
+        let prior = riichi_prior::prior(
+            &tiles,
+            &obs.melds[actor],
+            &legal.riichi,
+            &ctx,
+            history.rivers[actor].len(),
+        );
+        for (cut, eligible) in prior.into_iter().enumerate() {
+            row.set("rb1_riichi", cut, f64::from(eligible));
+        }
     }
     candidate::Legal {
         discards: legal.discards.map(|v| v != 0),

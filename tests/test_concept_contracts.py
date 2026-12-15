@@ -5,7 +5,7 @@ import riichienv
 import tensorflow as tf
 
 from log_dataset import _native_collection, scoring
-from model import candidate_predictions, critic, payment_scoring
+from model import candidate_predictions, critic, losses, payment_scoring
 from tests import feature_reference
 
 
@@ -139,7 +139,14 @@ def test_total_score_learns_public_evidence_and_shares_tsumo_predictions():
         {
             **public,
             "state": tf.zeros(
-                (1, critic.BELIEF_WIDTH + critic.PREDICTED_TAIL_WIDTH + 64)
+                (
+                    1,
+                    critic.BELIEF_WIDTH
+                    + critic.PREDICTED_TAIL_WIDTH
+                    + 64
+                    + 512
+                    + 64,
+                )
             ),
         }
     )
@@ -158,7 +165,7 @@ def test_total_score_learns_public_evidence_and_shares_tsumo_predictions():
     # Public values must affect predictions even when legal score support
     # stays identical: two vs four fixed fu both round to the same fu floor.
     state = tf.zeros(
-        (1, critic.BELIEF_WIDTH + critic.PREDICTED_TAIL_WIDTH + 64)
+        (1, critic.BELIEF_WIDTH + critic.PREDICTED_TAIL_WIDTH + 64 + 512 + 64)
     )
     values = []
     for fu in (2, 4):
@@ -234,3 +241,28 @@ def test_yakuhai_masks_follow_visible_copies_claims_and_exact_winds():
     for name in ("seat_wind", "round_wind"):
         assert probability[3, 0, :, scoring.NAMES.index(name)].sum() == 0
         assert (probability[4, 0, :, scoring.NAMES.index(name)] > 0).all()
+
+
+def test_constraint_learning_corrects_shared_features_without_moving_targets():
+    # A small shared representation feeds two heads. Hard masking alone
+    # cannot change the forbidden raw logit; the explicit loss must do so.
+    shared = tf.Variable([[0.5, 1.0, -0.5]])
+    target = tf.Variable([[0.5, -1e9, -0.5]])
+    for binary in (True, False):
+        with tf.GradientTape(persistent=True) as tape:
+            raw = shared * 2
+            penalty = tf.reduce_mean(
+                losses.constraint_divergence(raw, target, binary=binary)
+            )
+        gradient = tape.gradient(penalty, shared)
+        assert gradient[0, 1] > 0
+        assert numpy.isfinite(gradient).all()
+        assert tape.gradient(penalty, target) is None
+        updated = shared - 0.1 * gradient
+        assert updated[0, 1] < shared[0, 1]
+        assert (
+            tf.reduce_mean(
+                losses.constraint_divergence(updated * 2, target, binary=binary)
+            )
+            < penalty
+        )

@@ -17,7 +17,7 @@ TensorFlow, the pinned patched simulator and the native feature generator.
 
 Mount datasets, weights and an output directory, then pass a training command
 after the image name. NVIDIA training requires NVIDIA Container Toolkit and
-`--gpus` on `docker run`. See the [MMD command](../training/corrections/README.md).
+`--gpus` on `docker run`. See the [training schedule](../training/README.md).
 
 ## Files
 

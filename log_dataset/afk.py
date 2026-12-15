@@ -3,6 +3,7 @@
 import numpy
 
 from log_dataset import replay
+from model import outcomes
 
 from . import shanten
 
@@ -11,6 +12,9 @@ def suspected_afk_kyokus(rounds):
     evidence = {}
     streaks = [[] for _ in range(4)]
     for number, events in enumerate(rounds):
+        if outcomes.platform_error(events):
+            streaks = [[] for _ in range(4)]
+            continue
         state = replay.Replay.from_start("quality", events[0])
         runs = [[] for _ in range(4)]
         held = [None] * 4
@@ -99,7 +103,7 @@ def suspected_afk_kyokus(rounds):
 
 
 def retained_hands(events):
-    """Remove every player's decisions in a suspected AFK hand."""
+    """Exclude suspected AFK hands and explicit platform-error hands."""
     rounds = []
     for event in events:
         if event["type"] == "start_kyoku":
@@ -108,5 +112,7 @@ def retained_hands(events):
             rounds[-1].append(event)
     excluded = suspected_afk_kyokus(rounds)
     return [
-        hand for number, hand in enumerate(rounds) if number not in excluded
+        hand
+        for number, hand in enumerate(rounds)
+        if number not in excluded and not outcomes.platform_error(hand)
     ]

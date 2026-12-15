@@ -165,5 +165,6 @@ fields! {
     candidate_yaku_shanten: INT8 [16, 3],
     public_bonus: INT8 [4],
     candidate_fu: INT16 [16],
+    rb1_riichi: INT8 [37],
 }
 pub const ROW_BYTES: usize = FIELDS[FIELDS.len() - 1].offset + FIELDS[FIELDS.len() - 1].size;

@@ -37,24 +37,8 @@ std::uint8_t replacement_number(Hand const &hand)
   return entry.value;
 }
 
-struct FamilyDistances {
-  std::uint8_t standard;
-  std::uint8_t pairs;
-  std::uint8_t orphans;
-
-  std::uint8_t minimum() const
-  {
-    return std::min({standard, pairs, orphans});
-  }
-};
-
-FamilyDistances family_distances(
-    Hand const &hand, std::uint8_t standard, bool minimum_only)
+std::array<std::uint8_t, 2> special_replacement_numbers(Hand const &hand)
 {
-  if (minimum_only &&
-      (standard <= 1 || std::accumulate(hand.begin(), hand.end(), 0u) < 12)) {
-    return {standard, 255, 255};
-  }
   unsigned pairs = 0, distinct = 0, orphans = 0;
   bool orphan_pair = false;
   for (unsigned tile = 0; tile < 34; ++tile) {
@@ -66,10 +50,18 @@ FamilyDistances family_distances(
     }
   }
   return {
-      standard,
       static_cast<std::uint8_t>(
           7 - pairs + std::max(0, 7 - static_cast<int>(distinct))),
       static_cast<std::uint8_t>(14 - orphans - orphan_pair)};
+}
+
+std::uint8_t all_replacement_number(Hand const &hand, std::uint8_t best)
+{
+  if (best <= 1 || std::accumulate(hand.begin(), hand.end(), 0u) < 12) {
+    return best;
+  }
+  auto const special = special_replacement_numbers(hand);
+  return std::min({best, special[0], special[1]});
 }
 
 // There are at most 91 removable unordered pairs in a 14-tile hand.
@@ -172,9 +164,8 @@ Neighborhood &neighborhood(Hand const &hand)
 void prepare(Hand const &hand, StructuralNode &node)
 {
   if (node.valid) return;
-  auto const distances = family_distances(hand, replacement_number(hand), true);
-  node.base[0] = distances.standard;
-  node.base[1] = distances.minimum();
+  node.base[0] = replacement_number(hand);
+  node.base[1] = all_replacement_number(hand, node.base[0]);
   node.valid = true;
 }
 
@@ -209,7 +200,7 @@ std::uint64_t ukeire(
         (std::accumulate(hand.begin(), hand.end(), 0u) + 1) / 3;
     if (!node.valid) {
       node.base[0] = N::keys3[suits][honors][melds];
-      node.base[1] = family_distances(hand, node.base[0], true).minimum();
+      node.base[1] = all_replacement_number(hand, node.base[0]);
       node.valid = true;
     }
     if constexpr (tenpai_only) {
@@ -570,23 +561,16 @@ extern "C" std::uint8_t nyanten_shanten(std::uint8_t const *counts)
 {
   Hand hand;
   std::copy_n(counts, 34, hand.begin());
-  return family_distances(hand, replacement_number(hand), true).minimum();
-}
-
-extern "C" std::uint8_t nyanten_standard_shanten(std::uint8_t const *counts)
-{
-  Hand hand;
-  std::copy_n(counts, 34, hand.begin());
-  return replacement_number(hand);
+  return all_replacement_number(hand, replacement_number(hand));
 }
 
 extern "C" std::uint32_t nyanten_families(std::uint8_t const *counts)
 {
   Hand hand;
   std::copy_n(counts, 34, hand.begin());
-  auto const distances = family_distances(hand, replacement_number(hand), false);
-  return distances.standard | (std::uint32_t{distances.pairs} << 8) |
-      (std::uint32_t{distances.orphans} << 16);
+  auto const special = special_replacement_numbers(hand);
+  return replacement_number(hand) | (std::uint32_t{special[0]} << 8) |
+      (std::uint32_t{special[1]} << 16);
 }
 
 extern "C" std::uint64_t nyanten_draw(std::uint8_t const *counts, unsigned mode)

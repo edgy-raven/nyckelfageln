@@ -5,8 +5,8 @@ import json
 
 import numpy
 
-from log_dataset import _native_collection, call_states, replay_outcomes
-from model import actions, payment_scoring
+from log_dataset import _native_collection, boundary_outcomes, call_states
+from model import actions, outcomes
 
 
 def initial_features(seed):
@@ -22,7 +22,6 @@ def predictor(actor):
 
     from log_dataset import training_data
 
-    strategy = tf.distribute.get_strategy()
     packing = training_data.PackedBatch(
         {
             name: tf.TensorSpec([None, *spec["shape"]], spec["dtype"])
@@ -69,27 +68,7 @@ def predictor(actor):
         ]
     )
     def predict(inputs, count):
-        if strategy.num_replicas_in_sync == 1:
-            outputs = strategy.run(infer, args=(inputs,))
-        else:
-            size = tf.shape(next(iter(inputs["base"].values())))[0] // (
-                strategy.num_replicas_in_sync
-            )
-            with tf.device("/CPU:0"):
-                distributed = (
-                    strategy.experimental_distribute_values_from_function(
-                        lambda ctx: call_states.tensor_packed_select(
-                            inputs,
-                            tf.range(
-                                ctx.replica_id_in_sync_group * size,
-                                (ctx.replica_id_in_sync_group + 1) * size,
-                            ),
-                        )
-                    )
-                )
-            outputs = strategy.gather(
-                strategy.run(infer, args=(distributed,)), axis=0
-            )
+        outputs = infer(inputs)
         return outputs[:count]
 
     boundaries = numpy.cumsum(
@@ -98,10 +77,7 @@ def predictor(actor):
 
     def packed_predict(inputs):
         count = len(inputs["decision_phase"])
-        size = (count + strategy.num_replicas_in_sync - 1) // (
-            strategy.num_replicas_in_sync
-        )
-        size = (1 << (size - 1).bit_length()) * strategy.num_replicas_in_sync
+        size = 1 << (count - 1).bit_length()
         indices = numpy.minimum(numpy.arange(size), count - 1)
         with tf.device("/CPU:0"):
             packed = tf.nest.map_structure(
@@ -186,7 +162,6 @@ def collect(
     *,
     collector=None,
     with_labels=False,
-    reference_policy=None,
 ):
     return collect_streams(
         predict,
@@ -196,7 +171,6 @@ def collect(
                 seed,
                 collector=collector,
                 with_labels=with_labels,
-                reference_policy=reference_policy,
             )
         ],
     )[0]
@@ -243,27 +217,45 @@ def collect_streams(
     return results
 
 
-def root_continuation(
-    root,
-    action,
-    seed,
-    *,
-    reference_policy=None,
-    root_only=False,
-    root_affinity=None,
-    policy_features=None,
-):
-    """Force one action and replay a single seeded wall to hand end."""
-    return collection_steps(
-        games=1,
-        seed=seed,
-        collector=root.fork(1, seed, until_hand_end=True),
-        forced_root=(root.decision, int(action)),
-        with_labels=True,
-        reference_policy=reference_policy,
-        root_only=root_only,
-        root_affinity=root_affinity,
-        policy_features=policy_features,
+def boundary_events(logs, indices, features, chosen):
+    """Label the actual resolution of each simulated action from its log."""
+    phase = numpy.asarray(features["decision_phase"])
+    action = numpy.select(
+        [phase == 0, phase == 3, phase == 1, phase == 4],
+        [
+            chosen,
+            chosen + 37,
+            numpy.where(
+                chosen == 149,
+                261 + numpy.asarray(features["trigger_tile_id"], numpy.int32),
+                chosen + 111,
+            ),
+            numpy.where(chosen == 0, 111, 260),
+        ],
+        default=chosen + 260,
+    )
+    starts = [
+        [i for i, event in enumerate(events) if event["type"] == "start_kyoku"]
+        + [len(events)]
+        for events in logs
+    ]
+    hands = [
+        [events[begin:end] for begin, end in zip(offsets, offsets[1:])]
+        for events, offsets in zip(logs, starts)
+    ]
+    return numpy.asarray(
+        [
+            boundary_outcomes.resolve(
+                hands[game][hand],
+                actor=int(seat),
+                start_index=int(event - starts[game][hand]),
+                phase=int(phase[row]),
+                action=int(action[row]),
+                win_action=int(chosen[row]) if phase[row] == 4 else None,
+            )
+            for row, (game, hand, seat, event) in enumerate(indices)
+        ],
+        dtype=numpy.int32,
     )
 
 
@@ -272,18 +264,9 @@ def collection_steps(
     seed,
     *,
     collector=None,
-    forced_root=None,
     with_labels=False,
-    reference_policy=None,
-    root_only=False,
-    root_affinity=None,
-    policy_features=None,
 ):
-    """Collect fresh games or supplied native continuations, without records.
-
-    root_affinity supplies visible route labels shared by root-only rows.
-    """
-    first = True
+    """Collect fresh own-policy games with exact observed outcomes."""
     if collector is None:
         collector = _native_collection.NativeCollector(games, seed)
     generator = numpy.random.default_rng(seed)
@@ -292,17 +275,8 @@ def collection_steps(
     while (request := collector.next()) is not None:
         count = len(request["head"])
         simulated_decisions += count
-        # Descendant decisions driven by a frozen policy only need the legal
-        # actions. The labeled learner features are retained at the root.
-        batch = request_batch(
-            request,
-            with_features=policy_features is None or not root_only or first,
-        )
-        outputs = yield (
-            batch["features"]
-            if policy_features is None
-            else policy_features(request, collector)
-        )
+        batch = request_batch(request)
+        outputs = yield batch["features"]
         batch["behavior"] = policy_log_probabilities(
             outputs, batch["head"], batch["legal"]
         )
@@ -313,39 +287,13 @@ def collection_steps(
         batch["chosen"] = (
             generator.random((len(cumulative), 1)) >= cumulative
         ).sum(axis=1)
-        batch["paired_root"] = numpy.zeros(count, numpy.bool_)
-        if first and forced_root is not None:
-            decision, action = forced_root
-            rows = numpy.arange(games) * (count // games) + decision
-            assert batch["legal"][rows, action].all()
-            batch["chosen"][rows] = action
-            batch["behavior"][rows] = -1e9
-            batch["behavior"][rows, action] = 0
-            batch["paired_root"][rows] = True
-        first = False
         collector.submit(batch["chosen"].tolist())
-        if root_only:
-            if batch["paired_root"].any():
-                selected = numpy.flatnonzero(batch["paired_root"])
-                batches.append(
-                    {
-                        "features": call_states.select(
-                            batch["features"], selected
-                        ),
-                        **{
-                            name: value[selected]
-                            for name, value in batch.items()
-                            if name != "features"
-                        },
-                    }
-                )
-        else:
-            batches.append(batch)
+        batches.append(batch)
     logs, statistics = collector.finish()
     statistics["simulated_decisions"] = simulated_decisions
     logs = [json.loads(events) for events in logs]
     for events in logs:
-        replay_outcomes.normalize_draw_payments(events)
+        outcomes.normalize_draw_payments(events)
     payments = []
     endings = []
     for events in logs:
@@ -362,10 +310,8 @@ def collection_steps(
                 starts[:completed], starts[1:] + [len(events)]
             )
         ]
-        payments.append(
-            [replay_outcomes.terminal_payments(hand) for hand in hands]
-        )
-        endings.extend(replay_outcomes.terminal_ending(hand) for hand in hands)
+        payments.append([outcomes.terminal_payments(hand) for hand in hands])
+        endings.extend(outcomes.terminal_ending(hand) for hand in hands)
     indices = numpy.concatenate([batch.pop("indices") for batch in batches])
     hand_indices = (
         numpy.concatenate(
@@ -375,38 +321,16 @@ def collection_steps(
     )
     batch = {
         name: numpy.concatenate([batch[name] for batch in batches])
-        for name in ("head", "legal", "chosen", "behavior", "paired_root")
+        for name in ("head", "legal", "chosen", "behavior")
     }
     features = call_states.concatenate([part["features"] for part in batches])
     if with_labels:
         from log_dataset import training_targets
 
         batch["labels"] = training_targets.label_rollouts(
-            logs, indices, features, root_affinity=root_affinity
+            logs, indices, features
         )
-    if reference_policy is not None:
-        batch["reference_log_probability"] = numpy.empty(
-            (len(indices), 150), numpy.float32
-        )
-        for game, events in enumerate(logs):
-            selected = numpy.flatnonzero(indices[:, 0] == game)
-            batch["reference_log_probability"][selected] = (
-                reference_policy.distribution(
-                    events,
-                    numpy.column_stack(
-                        (
-                            indices[selected, 3] - 1,
-                            indices[selected, 2],
-                            features["decision_phase"][selected],
-                        )
-                    ),
-                    batch["head"][selected],
-                    batch["legal"][selected],
-                )
-            )
-    payment_kind, payer, recipient = numpy.nonzero(
-        payment_scoring.PAYMENT_CELLS
-    )
+    payment_kind, payer, recipient = numpy.nonzero(outcomes.PAYMENT_CELLS)
     batch["payment_points"] = numpy.concatenate(payments)[
         hand_indices[:, None],
         payment_kind,
@@ -430,5 +354,8 @@ def collection_steps(
         hand_indices[:, None],
         (indices[:, 2, None] + numpy.arange(4)) % 4,
     ]
+    batch["boundary_event"] = boundary_events(
+        logs, indices, features, batch["chosen"]
+    )
     batch["features"] = features
     return batch, statistics

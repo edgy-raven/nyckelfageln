@@ -5,7 +5,6 @@ import atexit
 import concurrent.futures
 import gzip
 import hashlib
-import importlib.util
 import itertools
 import json
 import multiprocessing
@@ -16,7 +15,7 @@ import time
 
 import numpy
 
-from model import payment_scoring
+from model import outcomes
 from training import reporting
 
 WORKER_POLICIES = {}
@@ -182,9 +181,7 @@ def summarize(results, bootstrap_seed=0):
     grouped = {}
     for row in complete:
         pair = grouped.setdefault(row["seed"], {"new": [], "old": []})
-        rank_points = payment_scoring.saint3_jade_south(
-            row["scores"], row["ranks"]
-        )
+        rank_points = outcomes.saint3_jade_south(row["scores"], row["ranks"])
         for seat in range(4):
             pair["new" if seat in row["new_seats"] else "old"].append(
                 [
@@ -193,9 +190,7 @@ def summarize(results, bootstrap_seed=0):
                     row["ranks"][seat] == 4,
                     rank_points[seat],
                     row["scores"][seat],
-                    payment_scoring.SAINT3_JADE_SOUTH_OFFSETS[
-                        row["ranks"][seat] - 1
-                    ],
+                    outcomes.SAINT3_JADE_SOUTH_OFFSETS[row["ranks"][seat] - 1],
                 ]
             )
     metrics = (
@@ -227,7 +222,7 @@ def summarize(results, bootstrap_seed=0):
     summary = {
         "format": MATCH_FORMAT,
         "rank_point_formula": "ceil((final_score-25000)/1000 + ST3_offset)",
-        "rank_point_offsets": list(payment_scoring.SAINT3_JADE_SOUTH_OFFSETS),
+        "rank_point_offsets": list(outcomes.SAINT3_JADE_SOUTH_OFFSETS),
         "observed_games": len(results),
         "compared_games": len(complete),
         "seed_groups": len(grouped),
@@ -304,18 +299,11 @@ def start_worker(root, devices, batch_games):
 
     device = devices.get()
     for name in ("new", "old"):
-        if (root / name / "checkpoint").exists():
-            from training import reference_policy
-
-            WORKER_POLICIES[name] = reference_policy.ReferencePolicy(
-                root / name, device=device, capacity=batch_games * 3
-            )
-        else:
-            WORKER_POLICIES[name] = frozen_policy.FrozenPolicy(
-                model_path=root / name / "saved_model",
-                device=device,
-                memory_mb=1536,
-            )
+        WORKER_POLICIES[name] = frozen_policy.FrozenPolicy(
+            model_path=root / name / "saved_model",
+            device=device,
+            memory_mb=1536,
+        )
         atexit.register(WORKER_POLICIES[name].close)
 
 
@@ -377,7 +365,7 @@ def play_games(tasks):
                 "replay": replay_path,
                 "ranks": ranks,
                 "scores": list(env.scores()),
-                "rank_points": payment_scoring.saint3_jade_south(
+                "rank_points": outcomes.saint3_jade_south(
                     env.scores(), ranks
                 ).tolist(),
                 "behavior": hand_behavior(env.mjai_log),
@@ -522,32 +510,8 @@ def run(args):
                 if path.is_file()
             }
             for name, model_path in (("new", args.new), ("old", args.old))
-            if name == "new" or args.reference_source is None
         },
     }
-    if args.reference_source is not None:
-        reference_files = {
-            "checkpoint": pathlib.Path(args.old),
-            "source/libriichi.so": pathlib.Path(
-                importlib.util.find_spec("libriichi").origin
-            ),
-            **{
-                f"source/{name}": pathlib.Path(args.reference_source)
-                / "mortal"
-                / name
-                for name in ("model.py", "engine.py")
-            },
-            **{
-                f"adapter/training/{name}": pathlib.Path(__file__).parent / name
-                for name in ("reference_policy.py", "frozen_policy.py")
-            },
-        }
-        manifest["mortal"] = {}
-        for name, path in reference_files.items():
-            with path.open("rb") as stream:
-                manifest["mortal"][name] = hashlib.file_digest(
-                    stream, "sha256"
-                ).hexdigest()
     manifest_path = root / "evaluation.json"
     if (
         manifest_path.exists()
@@ -564,11 +528,6 @@ def run(args):
     for name, model_path in (("new", args.new), ("old", args.old)):
         path = root / name
         if not path.exists():
-            if name == "old" and args.reference_source is not None:
-                for filename, source in reference_files.items():
-                    (path / filename).parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source, path / filename)
-                continue
             source = frozen_policy.source_directory(model_path)
             frozen_policy.freeze_source(source.parent, path / "source")
             # Freeze adjacent packages used by the export's own worker.
@@ -630,13 +589,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--new", required=True)
     parser.add_argument("--old", required=True)
-    parser.add_argument(
-        "--reference-source",
-        help="Reference policy checkout; --old is its .pth or ZIP",
-    )
-    parser.add_argument(
-        "--mortal-source", dest="reference_source", help=argparse.SUPPRESS
-    )
     parser.add_argument("--output", required=True)
     parser.add_argument("--games", type=int, default=10000)
     parser.add_argument("--seed", type=int)

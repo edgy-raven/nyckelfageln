@@ -44,6 +44,8 @@ def test_supervised_private_dropout_preserves_learned_bias_offsets():
         terms = []
         for name in (*names, "route_affinity_logits"):
             logits = supervised[name]
+            if name == beliefs.BELIEF_HEADS[2]:
+                logits = logits * tf.range(37, dtype=tf.float32)
             terms.append(tf.reduce_sum(tf.where(logits > -100.0, logits, 0.0)))
         loss = tf.add_n(terms)
     for name in (*names, "route_affinity_logits", *actions.TRAIN_POLICY_HEADS):

@@ -6,22 +6,13 @@ import pathlib
 import numpy
 import pytest
 
-from log_dataset import (
-    afk,
-    call_states,
-    records,
-    replay,
-    replay_outcomes,
-    shanten,
-)
-from model import payment_scoring
+from log_dataset import afk, call_states, records, replay, shanten
+from model import outcomes
 
 
 def test_full_scoring_and_hand_label_record_roundtrip():
     numpy.testing.assert_array_equal(
-        payment_scoring.saint3_jade_south(
-            [35100, 25000, 24900, -1000], [1, 2, 3, 4]
-        ),
+        outcomes.saint3_jade_south([35100, 25000, 24900, -1000], [1, 2, 3, 4]),
         [136, 60, -5, -281],
     )
     events = json.loads(
@@ -57,7 +48,7 @@ def test_full_scoring_and_hand_label_record_roundtrip():
     numpy.testing.assert_array_equal(
         labels["round_end_source"], [row.round_end_source for row in rows]
     )
-    source = replay_outcomes.terminal_ending(afk.retained_hands(events)[0])[
+    source = outcomes.terminal_ending(afk.retained_hands(events)[0])[
         "round_end_source"
     ]
     numpy.testing.assert_array_equal(
@@ -79,17 +70,17 @@ def test_ron_ending_preserves_common_source_for_single_and_multiple_claims():
             numpy.int8(source).tobytes().rstrip(b"\0")
         )
     events = [{"type": "hora", "actor": 1, "target": 3}]
-    assert replay_outcomes.terminal_ending(events)["round_end_source"] == 3
+    assert outcomes.terminal_ending(events)["round_end_source"] == 3
     events.append({"type": "hora", "actor": 2, "target": 3})
-    assert replay_outcomes.terminal_ending(events)["round_end_source"] == 3
-    assert replay_outcomes.terminal_ending(events)["round_end_kind"] == 0
+    assert outcomes.terminal_ending(events)["round_end_source"] == 3
+    assert outcomes.terminal_ending(events)["round_end_kind"] == 0
     events[-1]["target"] = 0
     with pytest.raises(AssertionError, match="share the actual discarder"):
-        replay_outcomes.terminal_ending(events)
+        outcomes.terminal_ending(events)
     assert (
-        replay_outcomes.terminal_ending(
-            [{"type": "hora", "actor": 2, "target": 2}]
-        )["round_end_source"]
+        outcomes.terminal_ending([{"type": "hora", "actor": 2, "target": 2}])[
+            "round_end_source"
+        ]
         == -1
     )
 
@@ -152,7 +143,7 @@ def test_zero_payment_endings_keep_readiness_and_abort_separate():
                 {"type": "reach_accepted", "actor": seat} for seat in range(4)
             )
         events.append({"type": "ryukyoku", "deltas": deltas})
-        ending = replay_outcomes.terminal_ending(events)
+        ending = outcomes.terminal_ending(events)
         assert ending["round_end_kind"] == kind
         assert ending["round_end_source"] == -1
         numpy.testing.assert_array_equal(
@@ -167,9 +158,9 @@ def test_nagashi_readiness_matches_replayed_final_hands():
         .read_text()
     )
     events = events["events"]
-    replay_outcomes.normalize_draw_payments(events)
+    outcomes.normalize_draw_payments(events)
     hand = afk.retained_hands(events)[0]
-    ending = replay_outcomes.terminal_ending(hand)
+    ending = outcomes.terminal_ending(hand)
     assert ending["round_end_kind"] == 4
     state = replay.Replay.from_start("nagashi-ending", hand[0])
     for event in hand[1:]:
@@ -203,7 +194,7 @@ def test_recorded_four_kan_aborts_take_precedence_at_the_last_wall_draw():
         assert (
             fixture["next_hand"]["honba"] == fixture["events"][0]["honba"] + 1
         )
-        ending = replay_outcomes.terminal_ending(fixture["events"])
+        ending = outcomes.terminal_ending(fixture["events"])
         assert ending["round_end_kind"] == 3
         numpy.testing.assert_array_equal(ending["round_end_tenpai"], 0)
 
@@ -237,32 +228,32 @@ def test_missing_fourth_riichi_acceptance_uses_next_round_accounting():
         },
     ]
     original = json.loads(json.dumps(events))
-    replay_outcomes.normalize_recorded_endings(events)
+    outcomes.normalize_recorded_endings(events)
     assert len(events) == len(original)
     assert events[-3]["reason"] == "suucha_riichi"
-    payment = replay_outcomes.terminal_payments(events[:-1])
+    payment = outcomes.terminal_payments(events[:-1])
     numpy.testing.assert_array_equal(payment[3], -1000 * numpy.eye(4))
     numpy.testing.assert_array_equal(payment[:3], 0)
-    assert replay_outcomes.terminal_ending(events[:-1])["round_end_kind"] == 3
-    replay_outcomes.normalize_recorded_endings(events)
+    assert outcomes.terminal_ending(events[:-1])["round_end_kind"] == 3
+    outcomes.normalize_recorded_endings(events)
     numpy.testing.assert_array_equal(
-        replay_outcomes.terminal_payments(events[:-1]), payment
+        outcomes.terminal_payments(events[:-1]), payment
     )
     # Native logs already record the fourth acceptance: no double payment.
     events.insert(-3, {"type": "reach_accepted", "actor": 1})
-    replay_outcomes.normalize_recorded_endings(events)
+    outcomes.normalize_recorded_endings(events)
     numpy.testing.assert_array_equal(
-        replay_outcomes.terminal_payments(events[:-1]), payment
+        outcomes.terminal_payments(events[:-1]), payment
     )
     # Triple ron before acceptance leaves only the three paid sticks.
     original[-1]["scores"][1] += 1000
     original[-1]["kyotaku"] = 3
-    replay_outcomes.normalize_recorded_endings(original)
+    outcomes.normalize_recorded_endings(original)
     assert "reason" not in original[-3]
-    assert replay_outcomes.terminal_payments(original[:-1])[3, 1, 1] == 0
+    assert outcomes.terminal_payments(original[:-1])[3, 1, 1] == 0
     original[-1] = {"type": "end_game"}
     with pytest.raises(ValueError, match="score evidence"):
-        replay_outcomes.normalize_recorded_endings(original)
+        outcomes.normalize_recorded_endings(original)
 
 
 def test_missing_riichi_before_four_kan_abort_uses_paid_stick():
@@ -286,20 +277,20 @@ def test_missing_riichi_before_four_kan_abort_uses_paid_stick():
         },
     ]
     original = json.loads(json.dumps(events))
-    replay_outcomes.normalize_recorded_endings(events)
+    outcomes.normalize_recorded_endings(events)
     assert len(events) == len(original)
     assert events[:-3] == original[:-3]
     assert events[-3]["missing_riichi_acceptances"] == [1]
     assert "reason" not in events[-3]
-    payment = replay_outcomes.terminal_payments(events[:-1])
+    payment = outcomes.terminal_payments(events[:-1])
     numpy.testing.assert_array_equal(
-        replay_outcomes.net_payments(payment), [0, -1000, 0, 0, 1000]
+        outcomes.settlement(payment), [0, -1000, 0, 0, 1000]
     )
-    assert replay_outcomes.terminal_ending(events[:-1])["round_end_kind"] == 3
-    replay_outcomes.normalize_recorded_endings(events)
+    assert outcomes.terminal_ending(events[:-1])["round_end_kind"] == 3
+    outcomes.normalize_recorded_endings(events)
     numpy.testing.assert_array_equal(
-        replay_outcomes.terminal_payments(events[:-1]), payment
+        outcomes.terminal_payments(events[:-1]), payment
     )
     events[-1]["scores"][0] -= 1000
     with pytest.raises(ValueError, match="Inconsistent riichi accounting"):
-        replay_outcomes.normalize_recorded_endings(events)
+        outcomes.normalize_recorded_endings(events)

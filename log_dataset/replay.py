@@ -6,7 +6,7 @@ import inspect
 import numpy
 import riichienv
 
-from log_dataset import records, shanten
+from log_dataset import boundary_outcomes, records, shanten
 from model import actions
 
 CALL_TYPES = {"chi", "pon", "daiminkan"}
@@ -27,10 +27,55 @@ Observation = dataclasses.make_dataclass(
             "actor",
             "features",
             "reference_inputs",
+            "boundary_event",
             *records.LABELS,
         )
     ],
 )
+
+
+def triple_ron_claims(state, index, next_index):
+    """Recover claims when the recorded abort uniquely proves triple ron."""
+    event = state.events[index]
+    if event["type"] != "dahai":
+        return ()
+    next_index = boundary_outcomes.next_play(state.events, next_index)
+    ending = state.events[next_index]
+    if ending["type"] != "ryukyoku":
+        return ()
+    reason = ending.get("reason", "")
+    explicit = "sancha" in reason or reason == "triple_ron"
+    if reason and not explicit:
+        return ()
+    kans = [
+        seat
+        for seat, melds in enumerate(state.meld_events)
+        for meld in melds
+        if meld["type"] in {"ankan", "kakan", "daiminkan"}
+    ]
+    first_winds = (
+        all(len(river) == 1 for river in state.rivers)
+        and not any(state.meld_events)
+        and len({river[0]["pai"] for river in state.rivers}) == 1
+        and state.rivers[0][0]["pai"] in {"E", "S", "W", "N"}
+    )
+    if not explicit and (
+        state.live_wall == 0
+        or all(state.declared)
+        or (len(kans) >= 4 and len(set(kans)) > 1)
+        or first_winds
+    ):
+        return ()
+    claims = tuple(
+        actor
+        for actor in range(4)
+        if actor != event["actor"]
+        and any(
+            action.action_type == riichienv.ActionType.RON
+            for action in state.legal_observation(actor).legal_actions()
+        )
+    )
+    return claims if len(claims) == 3 else ()
 
 
 def recorded_win_choices(state, index, next_index):
@@ -43,6 +88,9 @@ def recorded_win_choices(state, index, next_index):
         next_index += 1
     if next_index == len(state.events):
         return {}
+    triple = triple_ron_claims(state, index, next_index)
+    if triple:
+        return {actor: (1, next_index) for actor in triple}
     winners = {}
     end = next_index
     while end < len(state.events) and state.events[end]["type"] == "hora":
@@ -95,6 +143,15 @@ def recorded_win_choices(state, index, next_index):
             choices[actor] = (1, winners[actor])
         elif not winners:
             choices[actor] = (0, index)
+    # A reasonless last-wall draw with three legal claims does not identify
+    # whether all three declined or a triple-ron abort occurred.
+    if (
+        not winners
+        and len(choices) == 3
+        and state.events[next_index]["type"] == "ryukyoku"
+        and "reason" not in state.events[next_index]
+    ):
+        return {}
     return choices
 
 
@@ -386,6 +443,11 @@ class Replay:
             elif (
                 event["type"] == "dahai"
                 and self.events[next_index]["type"] != "hora"
+                and not (
+                    self.events[next_index]["type"] == "ryukyoku"
+                    and len(win_choices) == 3
+                    and all(choice[0] == 1 for choice in win_choices.values())
+                )
             ):
                 # Other seats' intentions are censored by an accepted
                 # call; a losing claim must not be labeled as a pass.
@@ -533,6 +595,13 @@ class Replay:
                 phase=phase,
                 next_index=next_index,
                 win_choices=win_choices,
+            )
+            observation.boundary_event = boundary_outcomes.resolve(
+                self.events,
+                actor=actor,
+                start_index=next_index,
+                phase=phase,
+                win_action=(win_choices[actor][0] if phase == "WIN" else None),
             )
             training_targets.attach(observation, self, index)
             for name, value in training_targets.ron_labels(

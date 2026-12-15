@@ -1,145 +1,13 @@
-"""Score and payment vocabulary, public claim rules and match payoff."""
+"""Public yaku constraints and joint han/fu payment scoring."""
 
 import numpy
 import tensorflow as tf
 
-from model import input_features
-
-PAYMENT_TYPES = ("ron", "tsumo", "draw", "bank")
-SAINT3_JADE_SOUTH_OFFSETS = (125, 60, -5, -255)
-OBJECTIVE_ST3_SCALE = 100.0
-PAYMENT_CELLS = numpy.array(
-    [
-        [
-            [
-                payer == recipient if kind == "bank" else payer != recipient
-                for recipient in range(4)
-            ]
-            for payer in range(4)
-        ]
-        for kind in PAYMENT_TYPES
-    ]
-)
-
-
-# Scoring states are hand values, never payer-specific point amounts.
-# 20/25 fu require at least two han; sub-mangan hands stop at 110 fu.
-# Fu-capped mangan (3 han 70+ fu, 4 han 40+ fu) shares the limit tier.
-# Limit hands use representative han: mangan, haneman, baiman, sanbaiman,
-# kazoe. Named yakuman count once; at most four distinct families can stack
-# in the native four-player rules (double-value variants are normalized).
-SCORE_STATES = (
-    tuple(
-        (han, fu)
-        for han in range(1, 5)
-        for fu in (20, 25, *range(30, 111, 10))
-        if (han >= 2 or fu >= 30) and fu * 2 ** (han + 2) < 2000
-    )
-    + tuple((han, 0) for han in (5, 6, 8, 11, 13))
-    + tuple((0, count) for count in range(1, 5))
-)
-
-
-def basic_points(han, fu):
-    if han >= 13:
-        return 8000
-    if han >= 11:
-        return 6000
-    if han >= 8:
-        return 4000
-    if han >= 6:
-        return 3000
-    if han >= 5:
-        return 2000
-    return min(2000, fu * 2 ** (han + 2))
-
-
-# Derived monetary alphabet, including exhaustive draws and pao shares.
-# Bank awards also have four public-state atoms; records store raw amounts.
-PAYMENT_VALUES = numpy.array(
-    sorted(
-        {-1000, 0, 750, 1000, 1500, 3000}
-        | {
-            4000 * count * factor
-            for count in range(1, 5)
-            for factor in (1, 2, 3, 4, 6, 8, 12)
-        }
-        | {
-            100
-            * (
-                (
-                    factor * (8000 * fu if han == 0 else basic_points(han, fu))
-                    + 99
-                )
-                // 100
-            )
-            for han, fu in SCORE_STATES
-            for factor in (1, 2, 4, 6)
-        }
-    ),
-    dtype=numpy.int32,
-)
-
-
-def score_class(han, fu, yakuman):
-    if yakuman:
-        return SCORE_STATES.index((0, han // 13))
-    if han >= 5:
-        return SCORE_STATES.index(
-            (max(tier for tier in (5, 6, 8, 11, 13) if tier <= han), 0)
-        )
-    return SCORE_STATES.index(
-        (5, 0) if basic_points(han, fu) == 2000 else (han, fu)
-    )
-
-
-def saint3_jade_south(scores, ranks):
-    """Final ST3 return, with one-based ranks and scores in table points."""
-    return numpy.ceil(
-        (numpy.asarray(scores) - 25000) / 1000
-        + numpy.asarray(SAINT3_JADE_SOUTH_OFFSETS)[numpy.asarray(ranks) - 1]
-    ).astype(numpy.int32)
-
-
-def payment_classes(payments):
-    values = numpy.asarray(payments)
-    matches = values[..., None] == PAYMENT_VALUES
-    if not matches.any(-1).all():
-        raise ValueError(
-            "payment is outside the declared classes: "
-            f"{numpy.unique(values[~matches.any(-1)]).tolist()}"
-        )
-    return matches.argmax(-1)
-
-
-YAKU_NAMES = (
-    "pinfu",
-    "tanyao",
-    "iipeikou",
-    "haku",
-    "hatsu",
-    "chun",
-    "seat_wind",
-    "round_wind",
-    "sanshoku_doujun",
-    "ittsuu",
-    "chanta",
-    "honroutou",
-    "toitoi",
-    "sanankou",
-    "sankantsu",
-    "sanshoku_doukou",
-    "chiitoitsu",
-    "shousangen",
-    "honitsu",
-    "junchan",
-    "ryanpeikou",
-    "chinitsu",
-    "yakuman",
-)
+from log_dataset import scoring
+from model import input_features, outcomes
 
 # Unlisted pairs may coexist; yakuman replaces ordinary scored yaku.
-EXCLUSIVE = numpy.zeros((len(YAKU_NAMES), len(YAKU_NAMES)), bool)
+EXCLUSIVE = numpy.zeros((len(scoring.NAMES), len(scoring.NAMES)), bool)
 for name, others in {
     "pinfu": (
         "haku hatsu chun seat_wind round_wind honroutou toitoi sanankou "
@@ -173,16 +41,16 @@ for name, others in {
     "junchan": "haku hatsu chun seat_wind round_wind",
     "ryanpeikou": "haku hatsu chun seat_wind round_wind",
     "chinitsu": "haku hatsu chun seat_wind round_wind",
-    "yakuman": " ".join(YAKU_NAMES[:-1]),
+    "yakuman": " ".join(scoring.NAMES[:-1]),
 }.items():
     for other in others.split():
-        EXCLUSIVE[YAKU_NAMES.index(name), YAKU_NAMES.index(other)] = True
-        EXCLUSIVE[YAKU_NAMES.index(other), YAKU_NAMES.index(name)] = True
+        EXCLUSIVE[scoring.NAMES.index(name), scoring.NAMES.index(other)] = True
+        EXCLUSIVE[scoring.NAMES.index(other), scoring.NAMES.index(name)] = True
 
 
 def exclusive_cliques(
     group=(),
-    candidates=frozenset(range(len(YAKU_NAMES))),
+    candidates=frozenset(range(len(scoring.NAMES))),
     excluded=frozenset(),
 ):
     """Maximal exclusive sets, built once from the scored-yaku graph."""
@@ -200,7 +68,7 @@ def exclusive_cliques(
 
 EXCLUSIVE_CLIQUES = numpy.array(
     [
-        [index in group for index in range(len(YAKU_NAMES))]
+        [index in group for index in range(len(scoring.NAMES))]
         for group in exclusive_cliques()
     ],
     numpy.float32,
@@ -373,56 +241,6 @@ def fixed_meld_fu(inputs, *, melds=None):
     )
 
 
-def completion_yaku_support(inputs, melds, allowed):
-    """Yaku support from public groups and remaining tile copies."""
-    # Concealed tiles can still be discarded and claimed later. Only
-    # publicly unavailable copies rule out a future yakuhai triplet.
-    available = (
-        4
-        - tf.cast(inputs["known_unavailable_counts"], tf.float32)[:, None]
-        + tf.cast(inputs["candidate_hand_counts"][:, 0], tf.float32)[:, None]
-        + tf.reduce_sum(
-            tf.one_hot(input_features.meld_tile_ids(inputs), 34)
-            * tf.cast(input_features.meld_tile_valid(inputs), tf.float32)[
-                ..., None
-            ],
-            axis=(2, 3),
-        )
-    )
-    # The offered discard is still claimable, except by its discarder.
-    available += (
-        tf.one_hot(inputs["trigger_tile_id"], 34)[:, None]
-        * tf.cast(inputs["trigger_valid"], tf.float32)[:, None, None]
-        * tf.cast(
-            tf.range(4)[None]
-            != tf.cast(inputs["trigger_source"], tf.int32)[:, None],
-            tf.float32,
-        )[..., None]
-    )
-    triplets = tf.reduce_any(melds[..., 1:] > 0, axis=-1) | (
-        (available >= 3) & (tf.reduce_sum(melds, axis=(-1, -2)) < 4)[..., None]
-    )
-    yakuhai = tf.concat(
-        [
-            triplets[..., 31:34],
-            tf.gather(
-                triplets,
-                tf.cast(inputs["seat_wind"], tf.int32) + 27,
-                axis=2,
-                batch_dims=2,
-            )[..., None],
-            tf.gather(
-                triplets,
-                tf.cast(inputs["prevailing_wind"], tf.int32) + 27,
-                axis=2,
-                batch_dims=1,
-            )[..., None],
-        ],
-        axis=-1,
-    )
-    return tf.concat([allowed[..., :3], yakuhai, allowed[..., 8:]], -1)
-
-
 class CompletionMask(tf.keras.layers.Layer):
     def call(self, values):
         logits, inputs = values
@@ -441,12 +259,12 @@ class CompletionMask(tf.keras.layers.Layer):
         return logits - complement
 
 
-SCORES = SCORE_STATES
+SCORES = outcomes.SCORE_STATES
 
 
 # Settlement factors: nondealer tsumo share, dealer tsumo share, ordinary
 # ron, dealer ron. True yakuman states encode their multiplicity.
-CELLS = numpy.argwhere(PAYMENT_CELLS)[:24]
+CELLS = numpy.argwhere(outcomes.PAYMENT_CELLS)[:24]
 PAYMENT_ENVIRONMENTS = numpy.where(
     CELLS[:, 0] == 0,
     2 + (CELLS[:, 2] == numpy.arange(4)[:, None]),
@@ -465,7 +283,9 @@ PAYMENTS_BY_FACTOR = numpy.where(
     * (
         (
             numpy.array([1, 2, 4, 6])[:, None]
-            * numpy.array([basic_points(han, fu) for han, fu in SCORES])
+            * numpy.array(
+                [outcomes.basic_points(han, fu) for han, fu in SCORES]
+            )
             + 99
         )
         // 100
@@ -509,7 +329,9 @@ LEGAL_SCORE_STATES = (
         | (SCORE_HAN == 0)
     )
     & (RON | (SCORE_HAN != 1) | (SCORE_FU != 110))
-    & (PAYMENTS_BY_FACTOR[..., None] == PAYMENT_VALUES).any(-1)[:, None, None]
+    & (PAYMENTS_BY_FACTOR[..., None] == outcomes.PAYMENT_VALUES).any(-1)[
+        :, None, None
+    ]
 ).reshape(-1, 3, len(SCORES))
 
 
@@ -563,64 +385,6 @@ def masked_score_logits(
         logits,
         -1e9,
     )
-
-
-def completion_score_support(inputs, fu, yakuman, seats):
-    """Legal han/fu classes for each completion mode."""
-    fu = fu[:, :seats]
-    opened = tf.reduce_any(
-        (input_features.meld_tile_valid(inputs)[..., 0] > 0)
-        & (inputs["meld_type"] != 4),
-        -1,
-    )[:, :seats]
-    required = inputs["riichi_state"][:, :seats] > 0
-    table = tf.constant(LEGAL_SCORE_STATES.reshape(4, 129, 3, -1))
-    modes = []
-    for environment in (2, 0):
-        allowed = tf.gather(table[environment], fu)
-        modes.append(
-            (
-                allowed[..., 0, :]
-                & ~required[..., None]
-                & minimum_han_mask(
-                    tf.zeros_like(fu),
-                    bonus=tf.cast(
-                        inputs["public_bonus"][:, :seats],
-                        tf.int32,
-                    ),
-                )
-            )
-            | (
-                allowed[..., 1, :]
-                & ~opened[..., None]
-                & minimum_han_mask(
-                    tf.cast(required, tf.int32) + int(environment == 0),
-                    bonus=tf.cast(
-                        inputs["public_bonus"][:, :seats],
-                        tf.int32,
-                    ),
-                )
-            )
-        )
-    allowed = tf.stack(modes, axis=2)
-    allowed &= ((tf.constant(SCORE_HAN) != 0) | yakuman[:, :seats, None])[
-        :, :, None
-    ]
-    return allowed
-
-
-@tf.function(reduce_retracing=True)
-def completion_supports(inputs):
-    melds = public_melds(inputs)
-    allowed = support(melds)
-    return {
-        "completion_yaku_support": completion_yaku_support(
-            inputs, melds, allowed
-        ),
-        "completion_score_support": completion_score_support(
-            inputs, fixed_meld_fu(inputs, melds=melds), allowed[..., -1], 1
-        ),
-    }
 
 
 class CompletionScoreMask(tf.keras.layers.Layer):
@@ -826,3 +590,111 @@ class CompletionScoreCoupling(tf.keras.layers.Layer):
             conditional + tf.math.log(tf.maximum(mass, 1e-30)),
             -1e9,
         )
+
+
+def completion_yaku_support(inputs, melds, allowed):
+    """Yaku support from public groups and remaining tile copies."""
+    # Concealed tiles can still be discarded and claimed later. Only
+    # publicly unavailable copies rule out a future yakuhai triplet.
+    available = (
+        4
+        - tf.cast(inputs["known_unavailable_counts"], tf.float32)[:, None]
+        + tf.cast(inputs["candidate_hand_counts"][:, 0], tf.float32)[:, None]
+        + tf.reduce_sum(
+            tf.one_hot(input_features.meld_tile_ids(inputs), 34)
+            * tf.cast(input_features.meld_tile_valid(inputs), tf.float32)[
+                ..., None
+            ],
+            axis=(2, 3),
+        )
+    )
+    # The offered discard is still claimable, except by its discarder.
+    available += (
+        tf.one_hot(inputs["trigger_tile_id"], 34)[:, None]
+        * tf.cast(inputs["trigger_valid"], tf.float32)[:, None, None]
+        * tf.cast(
+            tf.range(4)[None]
+            != tf.cast(inputs["trigger_source"], tf.int32)[:, None],
+            tf.float32,
+        )[..., None]
+    )
+    triplets = tf.reduce_any(melds[..., 1:] > 0, axis=-1) | (
+        (available >= 3) & (tf.reduce_sum(melds, axis=(-1, -2)) < 4)[..., None]
+    )
+    yakuhai = tf.concat(
+        [
+            triplets[..., 31:34],
+            tf.gather(
+                triplets,
+                tf.cast(inputs["seat_wind"], tf.int32) + 27,
+                axis=2,
+                batch_dims=2,
+            )[..., None],
+            tf.gather(
+                triplets,
+                tf.cast(inputs["prevailing_wind"], tf.int32) + 27,
+                axis=2,
+                batch_dims=1,
+            )[..., None],
+        ],
+        axis=-1,
+    )
+    return tf.concat([allowed[..., :3], yakuhai, allowed[..., 8:]], -1)
+
+
+def completion_score_support(inputs, fu, yakuman, seats):
+    """Legal han/fu classes for each completion mode."""
+    fu = fu[:, :seats]
+    opened = tf.reduce_any(
+        (input_features.meld_tile_valid(inputs)[..., 0] > 0)
+        & (inputs["meld_type"] != 4),
+        -1,
+    )[:, :seats]
+    required = inputs["riichi_state"][:, :seats] > 0
+    table = tf.constant(LEGAL_SCORE_STATES.reshape(4, 129, 3, -1))
+    modes = []
+    for environment in (2, 0):
+        allowed = tf.gather(table[environment], fu)
+        modes.append(
+            (
+                allowed[..., 0, :]
+                & ~required[..., None]
+                & minimum_han_mask(
+                    tf.zeros_like(fu),
+                    bonus=tf.cast(
+                        inputs["public_bonus"][:, :seats],
+                        tf.int32,
+                    ),
+                )
+            )
+            | (
+                allowed[..., 1, :]
+                & ~opened[..., None]
+                & minimum_han_mask(
+                    tf.cast(required, tf.int32) + int(environment == 0),
+                    bonus=tf.cast(
+                        inputs["public_bonus"][:, :seats],
+                        tf.int32,
+                    ),
+                )
+            )
+        )
+    allowed = tf.stack(modes, axis=2)
+    allowed &= ((tf.constant(SCORE_HAN) != 0) | yakuman[:, :seats, None])[
+        :, :, None
+    ]
+    return allowed
+
+
+@tf.function(reduce_retracing=True)
+def completion_supports(inputs):
+    melds = public_melds(inputs)
+    allowed = support(melds)
+    return {
+        "completion_yaku_support": completion_yaku_support(
+            inputs, melds, allowed
+        ),
+        "completion_score_support": completion_score_support(
+            inputs, fixed_meld_fu(inputs, melds=melds), allowed[..., -1], 1
+        ),
+    }

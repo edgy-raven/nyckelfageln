@@ -3,23 +3,23 @@
 [shanten.py](../shanten.py) exposes the C++ hand-analysis routines to Python.
 Standard-hand shanten uses vendored Nyanten tables; the local wrapper adds
 seven pairs, thirteen orphans, improving tiles and bounded completion searches.
-The family and minimum entry points share the same calculation. The family
-entry point returns all three distances. The minimum path skips special forms
-when standard shanten is already tenpai or complete, or when the concealed
-hand is too short for either special form. The standard-only entry point
-queries Nyanten directly.
 [yaku_shanten.cpp](yaku_shanten.cpp) calculates tanyao, flush and outside-hand
 distances.
 
 ## Build
 
-The [native feature engine](../native_collection/README.md) compiles these
-C++ calculations into the same extension that the Python hand-analysis
-functions call. Build it from the repository root:
+A C++17 compiler is required. The first call through `shanten.py` builds
+`.native/analysis.so`; you can trigger it explicitly from the repository root:
 
 ```sh
-python -m log_dataset.build_native_collection
+python -c 'from log_dataset import shanten; shanten.native()'
 ```
+
+A current prebuilt library loads from a read-only source directory.
+A file lock protects concurrent builders. Source, header or build-recipe changes
+trigger recompilation in a fresh Python process. `.native/` is a build cache.
+The [native feature engine](../native_collection/README.md) also uses these C++
+calculations.
 
 ## Source and license
 

@@ -31,6 +31,18 @@ for name, spec in _native_collection.INPUTS.items():
         NEURAL_INPUTS[name] = spec
 
 
+def gather(values, indices, *, nd=False, **kwargs):
+    """Keep compact integer gathers on device without changing their values."""
+    values = tf.convert_to_tensor(values)
+    operation = tf.gather_nd if nd else tf.gather
+    if values.dtype in (tf.int8, tf.uint8, tf.int16, tf.uint16):
+        return tf.cast(
+            operation(tf.cast(values, tf.float32), indices, **kwargs),
+            values.dtype,
+        )
+    return operation(values, indices, **kwargs)
+
+
 def candidate_melds(inputs):
     groups = tf.reduce_sum(
         tf.one_hot(tf.cast(inputs["candidate_meld_tiles"], tf.int32), 34)[
@@ -108,7 +120,7 @@ class NeuralFeatures(tf.keras.layers.Layer):
         super().build(input_shape)
 
     def call(self, inputs):
-        return {
+        result = {
             **neural_features(inputs),
             "tile_embedding": self.tile_projection(
                 tf.concat(
@@ -133,6 +145,8 @@ class NeuralFeatures(tf.keras.layers.Layer):
                 )
             ),
         }
+
+        return result
 
 
 def genbutsu_flags(inputs):

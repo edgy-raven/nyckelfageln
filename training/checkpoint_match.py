@@ -63,11 +63,6 @@ def run(args):
             args.devices,
             "--batch-games",
             str(args.batch_games),
-            *(
-                ["--reference-source", args.reference_source]
-                if args.reference_source
-                else []
-            ),
         ],
         check=True,
     )
@@ -77,10 +72,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("weights", "opponent", "output"):
         parser.add_argument("--" + name, required=True)
-    parser.add_argument("--reference-source")
-    parser.add_argument(
-        "--mortal-source", dest="reference_source", help=argparse.SUPPRESS
-    )
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--games", type=int, default=512)
     parser.add_argument("--workers", type=int, default=1)

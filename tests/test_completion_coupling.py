@@ -8,49 +8,6 @@ from model import payment_scoring
 from tests import feature_reference
 
 
-def test_prepared_completion_supports_round_trip_for_call_children():
-    base = {
-        name: numpy.zeros((1, *spec["shape"]), spec["dtype"])
-        for name, spec in _native_collection.INPUTS.items()
-    }
-    base["meld_tiles"].fill(37)
-    child = {name: value.copy() for name, value in base.items()}
-    child["meld_tiles"][0, 0, 0, :3] = [0, 1, 2]
-    child["meld_type"][0, 0, 0] = 1
-    child["public_bonus"][0, 0] = 4
-    owners = numpy.array([0], dtype="int32")
-    raw = call_states.combine(base, child, owners, owners)
-    observation = call_states.combine(
-        {name: value[0] for name, value in base.items()}, child, owners, owners
-    )
-    encoded = records.encode_completion(observation)
-    tensors = {name: tf.constant(value) for name, value in raw.items()}
-    stored = records.decode_completion(tensors, tf.constant([encoded]))
-    legacy = records.decode_completion(tensors, tf.constant([""]))
-    for name in call_states.COMPLETION_INPUTS:
-        numpy.testing.assert_array_equal(stored[name], legacy[name])
-        key = "post_call_" + name
-        numpy.testing.assert_array_equal(stored[key], legacy[key])
-        assert numpy.any(stored[name] != stored[key])
-
-    for key, layer, shape in (
-        (
-            "completion_yaku_support",
-            payment_scoring.CompletionMask(),
-            (1, 4, 2, 23),
-        ),
-        (
-            "completion_score_support",
-            payment_scoring.CompletionScoreMask(),
-            (1, 1, 2, len(payment_scoring.SCORES)),
-        ),
-    ):
-        logits = tf.zeros(shape)
-        original = layer([logits, tensors])
-        prepared = layer([logits, {**tensors, key: stored[key]}])
-        numpy.testing.assert_array_equal(prepared, original)
-
-
 def test_open_flush_requires_baiman_and_keeps_higher_score_estimates():
     public = {
         name: numpy.zeros((1, *spec["shape"]), spec["dtype"])
@@ -210,3 +167,46 @@ def test_yaku_coupling_survives_extreme_logits_without_breaking_masks():
     assert numpy.isfinite(probability).all()
     numpy.testing.assert_allclose(probability.sum(-1), 1, atol=1e-6)
     assert not probability[masked.numpy() < -1e8].any()
+
+
+def test_prepared_completion_supports_round_trip_for_call_children():
+    base = {
+        name: numpy.zeros((1, *spec["shape"]), spec["dtype"])
+        for name, spec in _native_collection.INPUTS.items()
+    }
+    base["meld_tiles"].fill(37)
+    child = {name: value.copy() for name, value in base.items()}
+    child["meld_tiles"][0, 0, 0, :3] = [0, 1, 2]
+    child["meld_type"][0, 0, 0] = 1
+    child["public_bonus"][0, 0] = 4
+    owners = numpy.array([0], dtype="int32")
+    raw = call_states.combine(base, child, owners, owners)
+    observation = call_states.combine(
+        {name: value[0] for name, value in base.items()}, child, owners, owners
+    )
+    encoded = records.encode_completion(observation)
+    tensors = {name: tf.constant(value) for name, value in raw.items()}
+    stored = records.decode_completion(tensors, tf.constant([encoded]))
+    legacy = records.decode_completion(tensors, tf.constant([""]))
+    for name in call_states.COMPLETION_INPUTS:
+        numpy.testing.assert_array_equal(stored[name], legacy[name])
+        key = "post_call_" + name
+        numpy.testing.assert_array_equal(stored[key], legacy[key])
+        assert numpy.any(stored[name] != stored[key])
+
+    for key, layer, shape in (
+        (
+            "completion_yaku_support",
+            payment_scoring.CompletionMask(),
+            (1, 4, 2, 23),
+        ),
+        (
+            "completion_score_support",
+            payment_scoring.CompletionScoreMask(),
+            (1, 1, 2, len(payment_scoring.SCORES)),
+        ),
+    ):
+        logits = tf.zeros(shape)
+        original = layer([logits, tensors])
+        prepared = layer([logits, {**tensors, key: stored[key]}])
+        numpy.testing.assert_array_equal(prepared, original)

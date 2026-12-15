@@ -6,6 +6,7 @@ from log_dataset import call_states, focus_sampling
 from model import actor as actor_layers
 from model import (
     beliefs,
+    boundary,
     candidate_predictions,
     critic,
     encoder,
@@ -13,6 +14,58 @@ from model import (
     joint_settlement,
     losses,
 )
+
+
+def fixed_chunk_compile(operation, chunk_size):
+    """Compile row-independent work for one shape, including ragged tails."""
+    compiled = tf.function(operation, jit_compile=True)
+
+    def call(*inputs, **kwargs):
+        tensor_kwargs = {
+            name: value
+            for name, value in kwargs.items()
+            if any(map(tf.is_tensor, tf.nest.flatten(value)))
+        }
+        options = {
+            name: value
+            for name, value in kwargs.items()
+            if name not in tensor_kwargs
+        }
+        arguments = (inputs, tensor_kwargs)
+        batch = tf.shape(tf.nest.flatten(arguments)[0])[0]
+        chunks = (batch + chunk_size - 1) // chunk_size
+        padded = chunks * chunk_size
+
+        def split(value):
+            shape = value.shape[1:]
+            rows = tf.pad(value, [(0, padded - batch)] + [(0, 0)] * shape.rank)
+            rows = tf.reshape(rows, [-1, chunk_size, *shape])
+            return tf.ensure_shape(rows, [None, chunk_size, *shape])
+
+        batched = tf.nest.map_structure(split, arguments)
+        args, named = tf.nest.map_structure(
+            lambda value: tf.TensorSpec(value.shape[1:], value.dtype), batched
+        )
+        concrete = compiled.get_concrete_function(*args, **named, **options)
+        outputs = tf.nest.map_structure(
+            lambda value: tf.TensorSpec(value.shape, value.dtype),
+            concrete.structured_outputs,
+        )
+        result = tf.map_fn(
+            lambda parts: concrete(*parts[0], **parts[1], **options),
+            batched,
+            fn_output_signature=outputs,
+            parallel_iterations=1,
+        )
+
+        def restore(value):
+            shape = tf.shape(value)
+            rows = tf.reshape(value, tf.concat([[-1], shape[2:]], axis=0))
+            return rows[: batch * (shape[1] // chunk_size)]
+
+        return tf.nest.map_structure(restore, result)
+
+    return call
 
 
 class JointPolicyPayment(tf.keras.Model):
@@ -40,11 +93,11 @@ class JointPolicyPayment(tf.keras.Model):
         belief_logits = self.beliefs(
             neural, hidden=board, rivers=critic_rivers, training=False
         )
-        # Downstream heads read these probabilities as fixed evidence. The
+        # Downstream heads read probabilities and scaled counts as evidence. The
         # original logits retain gradients for each head's supervised loss.
         belief_probability = {
             name: tf.keras.ops.stop_gradient(value)
-            for name, value in beliefs.Probabilities(dtype="float32")(
+            for name, value in beliefs.Evidence(dtype="float32")(
                 {
                     name: belief_logits[name]
                     for name in beliefs.BELIEF_HEADS + beliefs.COMPLETION_HEADS
@@ -167,7 +220,7 @@ class JointPolicyPayment(tf.keras.Model):
         self.player_context = critic.PlayerContext(dtype="float32")
         self.critic = critic.PaymentCritic(
             belief_offset=candidates.shape[-1],
-            engineered_width=observed.shape[-1] + candidate_evidence.shape[-1],
+            engineered_width=observed.shape[-1] + 89,
             player_width=self.player_context(
                 [inputs, critic_rivers, selected]
             ).shape[-1],
@@ -181,6 +234,7 @@ class JointPolicyPayment(tf.keras.Model):
             wait_logits=wait,
             eligibility_logits=eligibility,
         )
+        attention = None
         outputs = {
             **predictions,
             **actor_layers.build_board_heads(inputs, context, observed),
@@ -192,14 +246,24 @@ class JointPolicyPayment(tf.keras.Model):
                 predictions=predictions,
                 observed=observed,
                 evidence=candidate_evidence,
+                attention=attention,
             ),
         }
+        outputs["constraint_loss"] = tf.keras.layers.Add(dtype="float32")(
+            [
+                encoded["belief_constraint_loss"],
+                outputs["route_constraint_loss"],
+                encoded["round_completion_yaku_logits_constraint_loss"],
+                encoded["round_completion_score_logits_constraint_loss"],
+            ]
+        )
         # Auxiliary heads have visible-route and hindsight targets.
         # Only predictions enter the actor; labels stay in the trainer.
         self.actor = actor_layers.CallPolicy(
             tf.keras.Model(inputs, {**outputs, **encoded}, autocast=False),
             self.context,
             self.beliefs,
+            self.policy_values,
         )
         # Both paths reuse the same local/accepted-call encodings. Unused
         # final policy readouts have no path to the critic objective.
@@ -243,7 +307,10 @@ class JointPolicyPayment(tf.keras.Model):
             self.actor.policy.get_layer("route_hidden")(
                 losses.head_dropout(
                     tf.concat(
-                        [outputs["candidate"], outputs["candidate_features"]],
+                        [
+                            outputs["candidate"],
+                            outputs["candidate_features"][:, :89],
+                        ],
                         axis=-1,
                     ),
                     training,
@@ -273,8 +340,16 @@ class JointPolicyPayment(tf.keras.Model):
             ),
         }
 
-    def compile_training(self):
+    def compile_training(self, *, fixed_chunks=False):
         """Call after initialization so tracing binds live Keras variables."""
+        self.actor.bucket_calls = not fixed_chunks
+        self.actor.fold_candidate_readout(
+            lambda operation: (
+                fixed_chunk_compile(operation, 4096)
+                if fixed_chunks
+                else tf.function(operation, reduce_retracing=True)
+            )
+        )
         # Fuse fixed numerical blocks; sparse hand deduplication and policy
         # assembly stay outside XLA. Shared layers are compiled only once.
         for layer in self.actor.policy._flatten_layers():
@@ -284,18 +359,36 @@ class JointPolicyPayment(tf.keras.Model):
                 isinstance(layer, tf.keras.Sequential)
                 and layer.name in ("actor_refinement", "actor_refinement_1")
             ):
-                layer.call = tf.function(
-                    layer.call, jit_compile=True, reduce_retracing=True
+                # RiverEncoding.call selects river fields before chunking.
+                # Staging the entire board would copy unused candidate banks.
+                method = (
+                    "encode"
+                    if isinstance(layer, encoder.RiverEncoding)
+                    else "call"
                 )
-                if isinstance(layer, encoder.SuitResidual):
-                    # Retaining every fused intermediate exceeds memory on
-                    # call-heavy batches. Replay these deterministic blocks.
-                    layer.call = tf.recompute_grad(layer.call)
-        self.beliefs.tile_attention.encode = tf.function(
-            self.beliefs.tile_attention.encode,
-            jit_compile=True,
-            reduce_retracing=True,
-        )
+                operation = getattr(layer, method)
+                if fixed_chunks:
+                    chunk = (
+                        4096 if isinstance(layer, encoder.SuitResidual) else 256
+                    )
+                    compiled = fixed_chunk_compile(operation, chunk)
+                else:
+                    compiled = tf.function(
+                        operation, jit_compile=True, reduce_retracing=True
+                    )
+                setattr(layer, method, compiled)
+                # Retain suit intermediates for backpropagation instead of
+                # replaying the convolutions. Validate memory at run batch size.
+        if fixed_chunks:
+            self.beliefs.tile_attention.encode = fixed_chunk_compile(
+                self.beliefs.tile_attention.encode, 256
+            )
+        else:
+            self.beliefs.tile_attention.encode = tf.function(
+                self.beliefs.tile_attention.encode,
+                jit_compile=True,
+                reduce_retracing=True,
+            )
         self.critic.distributions = tf.function(
             self.critic.distributions, jit_compile=True
         )
@@ -308,6 +401,17 @@ class JointPolicyPayment(tf.keras.Model):
         self.critic.chunk_gradients = tf.function(
             self.critic.chunk_gradients, jit_compile=True
         )
+        self.critic.action_components = tf.function(
+            self.critic.action_components, jit_compile=True
+        )
+        self.critic.policy_components = tf.function(
+            self.critic.policy_components, jit_compile=True
+        )
+        # Rebuild the detached inference graph with the compiled chunk body.
+        self.policy_values = tf.function(
+            self.policy_values.python_function, reduce_retracing=True
+        )
+        self.actor.policy_values = self.policy_values
         self.critic.candidate_chunk = tf.function(
             self.critic.candidate_chunk, jit_compile=True
         )
@@ -315,8 +419,78 @@ class JointPolicyPayment(tf.keras.Model):
             self.critic.supervised_statistics
         )
 
-    def candidate_context(self, features, encoded):
-        return tf.concat(
+    @tf.function(reduce_retracing=True)
+    def policy_values(self, features, encoded, include_q=True):
+        """Detached outcome beliefs and Q metadata; only beliefs feed policy."""
+        active = critic.active_candidates(features, encoded["selected"])
+        state = tf.stop_gradient(
+            self.candidate_context(features, encoded, active)
+        )
+        chunk_size = 1024
+        rows = tf.shape(state)[0]
+        public = critic.public_inputs(
+            features, tf.boolean_mask(encoded["selected"], active)
+        )
+        survival_legal = joint_settlement.survival_event_support(public)
+        events = len(joint_settlement.EVENTS)
+        names = (
+            "boundary_probability",
+            "survival_event_probability",
+        )
+        widths = [events + 1, events]
+        if include_q:
+            names += ("conditional_q",)
+            widths += [events + 1]
+        chunks = tf.TensorArray(
+            tf.float32,
+            size=0,
+            dynamic_size=True,
+            element_shape=[chunk_size, sum(widths)],
+        )
+        for begin in tf.range(0, rows, chunk_size):
+            tf.autograph.experimental.set_loop_options(parallel_iterations=1)
+            indices = tf.minimum(begin + tf.range(chunk_size), rows - 1)
+            parts = self.critic.policy_components(
+                tf.gather(state, indices),
+                tf.gather(survival_legal, indices),
+                include_q=include_q,
+            )
+            chunks = chunks.write(
+                begin // chunk_size,
+                tf.concat(
+                    [parts[name] for name in names],
+                    axis=-1,
+                ),
+            )
+        values = tf.stop_gradient(chunks.concat()[:rows])
+        values = tf.scatter_nd(
+            tf.where(active),
+            values,
+            [tf.shape(encoded["selected"])[0], values.shape[-1]],
+        )
+        return dict(zip(names, tf.split(values, widths, -1)))
+
+    def candidate_context(self, features, encoded, mask=None):
+        if mask is not None:
+            encoded = {
+                name: (
+                    tf.boolean_mask(value, mask)
+                    if name
+                    in (
+                        "selected",
+                        "structure",
+                        "candidate_context",
+                        "route_affinity_logits",
+                        "candidate_completion",
+                        "engineered_context",
+                        "decision_board",
+                        "candidate_ron_logits",
+                    )
+                    else value
+                )
+                for name, value in encoded.items()
+            }
+        state = tf.concat(
             [
                 encoded["candidate_context"],
                 self.public(
@@ -339,16 +513,27 @@ class JointPolicyPayment(tf.keras.Model):
             axis=-1,
         )
 
+        state = tf.concat([state, encoded["decision_board"]], axis=-1)
+        return tf.concat(
+            [
+                state,
+                tf.stop_gradient(tf.sigmoid(encoded["candidate_ron_logits"])),
+                tf.cast(
+                    boundary.legal(features, encoded["selected"]), tf.float32
+                ),
+            ],
+            axis=-1,
+        )
+
     def call(self, inputs):
         outputs = self.actor(inputs[0])
         # Reuse the actor encoder output for critic supervision.
-        state = self.candidate_context(inputs[0], outputs)
         return {
             **outputs,
-            **self.supervised_outputs(inputs, outputs, state),
+            **self.supervised_outputs(inputs, outputs),
         }
 
-    def chosen_inputs(self, features, encoded, state, chosen):
+    def chosen_inputs(self, features, encoded, chosen):
         """One observed action per row, with the shared transition contract."""
         recorded = (
             tf.gather(chosen, encoded["selected"][:, 0])
@@ -357,14 +542,14 @@ class JointPolicyPayment(tf.keras.Model):
         selected = tf.boolean_mask(encoded["selected"], recorded)
         return {
             **joint_settlement.public_inputs(features),
-            "state": tf.boolean_mask(state, recorded),
+            "state": self.candidate_context(features, encoded, recorded),
             **critic.public_inputs(features, selected),
         }
 
-    def supervised_outputs(self, inputs, encoded, state):
+    def supervised_outputs(self, inputs, encoded):
         features, labels, _ = inputs
         recorded_inputs = self.chosen_inputs(
-            features, encoded, state, critic.chosen_actions(features, labels)
+            features, encoded, critic.chosen_actions(features, labels)
         )
         if not self.critic.built:
             self.critic(

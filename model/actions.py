@@ -4,7 +4,7 @@ import numpy
 import riichienv
 
 from log_dataset import features
-from model import payment_scoring
+from model import outcomes
 
 TRAIN_POLICY_HEADS = (
     "discard_policy_logits",
@@ -20,18 +20,59 @@ ACTOR_OUTPUTS = {
     "opponent_shanten_logits": [3, 4],
     "opponent_ukeire_by_shanten_logits": [3, 4, 34],
     "opponent_wait_logits": [3, 34],
-    "opponent_hand_count_logits": [3, 37, 5],
+    "opponent_concealed_counts": [3, 37],
     "round_completion_yaku_logits": [4, 2, 23],
-    "round_completion_score_logits": [1, 2, len(payment_scoring.SCORE_STATES)],
+    "round_completion_score_logits": [1, 2, len(outcomes.SCORE_STATES)],
     "discard_policy_logits": [37],
     "riichi_policy_logits": [74],
     "response_policy_logits": [150],
+    "riichi_action_logits": [2],
+    "response_action_logits": [4],
+    "chi_pattern_logits": [3],
     "kan_action_logits": [35],
+}
+
+
+# Public serving tensors; other actor outputs remain internal training/context.
+SERVING_ACTOR_OUTPUTS = {
+    name: ACTOR_OUTPUTS[name]
+    for name in (
+        *TRAIN_POLICY_HEADS,
+        "opponent_shanten_logits",
+        "riichi_action_logits",
+        "response_action_logits",
+        "chi_pattern_logits",
+    )
 }
 
 
 KAN_ACTIONS = {riichienv.ActionType.ANKAN, riichienv.ActionType.KAKAN}
 WIN_ACTIONS = {riichienv.ActionType.RON, riichienv.ActionType.TSUMO}
+
+
+SERVING_OUTPUTS = {
+    **SERVING_ACTOR_OUTPUTS,
+    "terminal_payment_probabilities": [
+        4,
+        4,
+        4,
+        len(outcomes.PAYMENT_VALUES) + 4,
+    ],
+    "payment_values": [len(outcomes.PAYMENT_VALUES) + 4],
+    "final_placement_probabilities": [4],
+    "review_outcome_probabilities": [7],
+    "settlement_mean": [5],
+    "settlement_variance": [5],
+    "critic_expected_points": [4],
+    "critic_action_indices": [2],
+    "critic_action_q": [],
+    "critic_belief_q": [],
+    "critic_boundary_probability": [61],
+    "critic_survival_event_probability": [60],
+    "critic_conditional_q": [61],
+    "critic_survival_q": [],
+    "critic_immediate_q_contributions": [60],
+}
 
 
 def phase_for_actions(legal_actions):
@@ -282,9 +323,6 @@ def select_policy_action(request, outputs, batch_index, temperature=0.0):
     }
 
 
-LOCAL_ACTION_IDS = (*range(112), *range(260, 295))
-
-
 def legal_choices(inputs):
     import tensorflow as tf
 
@@ -314,18 +352,68 @@ def legal_choices(inputs):
     }
 
 
-def local_candidate_mask(inputs):
+def last_discard_safe_tiles(inputs):
+    """Resolved last discard before our draw or accepted call, by base tile."""
     import tensorflow as tf
 
-    masks = legal_choices(inputs)
-    return tf.concat(
-        [
-            masks["discard_policy_logits"],
-            masks["riichi_policy_logits"],
-            masks["response_policy_logits"][:, :1],
-            masks["kan_action_logits"],
-        ],
-        axis=1,
+    river = {
+        name: tf.reshape(
+            tf.concat(
+                [inputs[f"river_{part}_{name}"] for part in ("pre", "post")],
+                axis=2,
+            ),
+            [-1, 192],
+        )
+        for name in (
+            "valid",
+            "tile_id",
+            "event_age",
+            "own_gap",
+            "live_wall",
+            "call_resolution",
+            "caller",
+        )
+    }
+    latest = tf.argmin(
+        tf.where(river["valid"] > 0, river["event_age"], 2), axis=1
+    )
+    cut = {
+        name: tf.gather(value, latest, axis=1, batch_dims=1)
+        for name, value in river.items()
+    }
+    # Wall counters are stored as float16 fractions; round back to integers.
+    wall = tf.cast(
+        tf.round(tf.cast(cut["live_wall"], tf.float32) * 70), tf.int32
+    )
+    draws = wall - tf.cast(inputs["live_wall_count"], tf.int32)
+    own_draw = tf.cast(inputs["current_draw_valid"], tf.int32)
+    # A later opposing call can change the wait without consuming a wall tile.
+    changed = tf.reduce_any(
+        (inputs["meld_tiles"][:, 1:, :, 0] < 37)
+        & (
+            (inputs["meld_call_age"][:, 1:] < cut["event_age"][:, None, None])
+            | (
+                (inputs["meld_type"][:, 1:] == 5)
+                & (
+                    inputs["meld_upgrade_age"][:, 1:]
+                    < cut["event_age"][:, None, None]
+                )
+            )
+        ),
+        axis=(1, 2),
+    )
+    phase = inputs["decision_phase"]
+    safe = (
+        ((phase == 0) | (phase == 3))
+        & (cut["valid"] > 0)
+        & (cut["call_resolution"] > 1)
+        & (cut["own_gap"] == 0)
+        & (draws == own_draw)
+        & ((own_draw > 0) | (cut["caller"] == 2))
+        & ~changed
+    )
+    return safe[:, None] & (
+        tf.range(34)[None] == tf.cast(cut["tile_id"][:, None], tf.int32)
     )
 
 
@@ -349,13 +437,19 @@ def guaranteed_safe_tiles(inputs):
         )
         >= 2
     )
-    return (inputs["genbutsu_to_seat"][:, 1:] > 0) | (
-        exhausted[:, None, :]
-        & (tf.range(34)[None, None, :] >= 27)
-        & (
-            kokushi_blocked[:, None, None]
-            | tf.reduce_any(
-                inputs["meld_tiles"][:, 1:, :, 0] < 37, axis=-1, keepdims=True
+    return (
+        (inputs["genbutsu_to_seat"][:, 1:] > 0)
+        | last_discard_safe_tiles(inputs)[:, None, :]
+        | (
+            exhausted[:, None, :]
+            & (tf.range(34)[None, None, :] >= 27)
+            & (
+                kokushi_blocked[:, None, None]
+                | tf.reduce_any(
+                    inputs["meld_tiles"][:, 1:, :, 0] < 37,
+                    axis=-1,
+                    keepdims=True,
+                )
             )
         )
     )

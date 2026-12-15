@@ -9,10 +9,6 @@ import numpy
 
 from log_dataset import _native_collection, call_states
 
-# Field name in existing prepared corpora.
-REFERENCE_ACTION_FIELD = "expert/mortal_action"
-
-
 BELIEF_LABELS = (
     "opponent_shanten",
     "opponent_ukeire",
@@ -53,6 +49,7 @@ LABELS = {
 
 
 PACKING = {
+    "feature/rb1_riichi": (2, 0),
     "feature/river_pre_tsumogiri": (1, 0),
     "feature/river_pre_current_dora_multiplicity": (3, 0),
     "feature/river_pre_dora_multiplicity_at_discard": (3, 0),
@@ -88,6 +85,7 @@ FIELDS.update(
 
 
 COMPLETION_FIELD = "feature/completion_supports"
+BOUNDARY_FIELD = "label/boundary_event"
 COMPLETION_WIDTHS = {
     name: int(numpy.prod(spec["shape"]))
     for name, spec in call_states.COMPLETION_INPUTS.items()
@@ -96,14 +94,10 @@ COMPLETION_BYTES = (sum(COMPLETION_WIDTHS.values()) + 7) // 8
 
 
 THREAT_FIELD = "feature/any_visible_threat"
-
-
-def reference_choices(parsed):
-    """Decode the recorded reference policy's head-local choices."""
-    import tensorflow as tf
-
-    packed = tf.io.decode_raw(parsed[REFERENCE_ACTION_FIELD], tf.int16)
-    return tf.cast(tf.reshape(packed, [-1]), tf.int32)
+RB1_FIELD = "feature/rb1_riichi"
+RB1_VERSION_FIELD = "feature/rb1_version"
+RB1_VERSION = 2
+LEGACY_RB1 = b"legacy"
 
 
 def parse_fields():
@@ -111,10 +105,15 @@ def parse_fields():
 
     return {
         **{name: tf.io.FixedLenFeature([], tf.string) for name in FIELDS},
+        RB1_FIELD: tf.io.FixedLenFeature(
+            [], tf.string, default_value=LEGACY_RB1
+        ),
+        RB1_VERSION_FIELD: tf.io.FixedLenFeature([], tf.int64, default_value=0),
         THREAT_FIELD: tf.io.FixedLenFeature([], tf.int64, default_value=-1),
         COMPLETION_FIELD: tf.io.FixedLenFeature(
             [], tf.string, default_value=""
         ),
+        BOUNDARY_FIELD: tf.io.FixedLenFeature([], tf.int64, default_value=-1),
     }
 
 
@@ -214,9 +213,16 @@ def serialize_observation(observation):
     from log_dataset import focus_sampling
 
     example = tf.train.Example()
+    example.features.feature[RB1_VERSION_FIELD].int64_list.value.append(
+        RB1_VERSION
+    )
     example.features.feature[THREAT_FIELD].int64_list.value.append(
         int(focus_sampling.any_visible_threat(observation.features))
     )
+    if getattr(observation, "boundary_event", None) is not None:
+        example.features.feature[BOUNDARY_FIELD].int64_list.value.append(
+            int(observation.boundary_event)
+        )
     for prefix, values, definitions in (
         ("feature", observation.features, _native_collection.INPUTS),
         ("label", vars(observation), LABELS),
@@ -261,6 +267,85 @@ def parse_batch(examples):
         parse_fields(),
     )
     return decode_batch(parsed)
+
+
+def legacy_rb1(
+    counts,
+    reds,
+    meld_tiles,
+    meld_types,
+    legal,
+    unavailable,
+    public_reds,
+    indicators,
+    indicator_valid,
+    seat,
+    wind,
+    turns,
+):
+    """Reconstruct actor-visible values for legacy training rows."""
+    result = numpy.zeros((len(legal), 37), dtype=numpy.int8)
+    for row in range(len(legal)):
+        tiles = []
+        for base, count in enumerate(counts[row, 0]):
+            first = int(base in (4, 13, 22) and not reds[row, 0, base // 9])
+            tiles.extend(
+                4 * base + copy for copy in range(first, first + count)
+            )
+        flags = _native_collection.legacy_prior(
+            tiles=tiles,
+            ankan=meld_tiles[row, 0, meld_types[row, 0] == 3].tolist(),
+            legal=legal[row].tolist(),
+            unavailable=unavailable[row].tolist(),
+            unavailable_red=(public_reds[row] + reds[row, 0]).tolist(),
+            dora=(4 * indicators[row, indicator_valid[row] > 0]).tolist(),
+            winds=(int(seat[row, 0]), int(wind[row])),
+            turns=int(turns[row, 0]),
+        )
+        result[row] = numpy.frombuffer(flags, dtype=numpy.int8)
+    return result
+
+
+def complete_rb1(inputs, indicators, indicator_valid, legacy):
+    import tensorflow as tf
+
+    flags = inputs["rb1_riichi"]
+    existing = tf.where(legacy[:, None], tf.zeros_like(flags), flags)
+    indices = tf.where(
+        legacy
+        & (inputs["decision_phase"] == 3)
+        & tf.reduce_any(inputs["riichi_discard_legal_mask"] > 0, axis=1)
+    )
+    fields = (
+        "candidate_hand_counts",
+        "candidate_hand_red",
+        "candidate_meld_tiles",
+        "candidate_meld_types",
+        "riichi_discard_legal_mask",
+        "known_unavailable_counts",
+        "public_visible_red_counts",
+    )
+    inputs_tail = ("seat_wind", "prevailing_wind", "opponent_discard_count")
+
+    def fill():
+        values = tf.numpy_function(
+            legacy_rb1,
+            [
+                tf.gather(value, indices[:, 0])
+                for value in (
+                    *(inputs[name] for name in fields),
+                    tf.cast(indicators, tf.int32),
+                    indicator_valid,
+                    *(inputs[name] for name in inputs_tail),
+                )
+            ],
+            tf.int8,
+        )
+        return tf.tensor_scatter_nd_update(
+            existing, indices, tf.ensure_shape(values, [None, 37])
+        )
+
+    return tf.cond(tf.size(indices) > 0, fill, lambda: existing)
 
 
 def decode_batch(parsed):
@@ -315,6 +400,13 @@ def decode_batch(parsed):
     inputs = {
         name: decoded["feature/" + name] for name in _native_collection.INPUTS
     }
+    inputs["rb1_riichi"] = complete_rb1(
+        inputs,
+        decoded["reference/dora_tile_id"],
+        decoded["reference/dora_valid"],
+        (parsed[RB1_VERSION_FIELD] != RB1_VERSION)
+        | tf.equal(parsed[RB1_FIELD], LEGACY_RB1),
+    )
     inputs.update(call_states.decode(parsed["feature/post_call"]))
     inputs = decode_completion(inputs, parsed.get(COMPLETION_FIELD))
     labels = {name: decoded["label/" + name] for name in LABELS}
@@ -323,6 +415,11 @@ def decode_batch(parsed):
             THREAT_FIELD, tf.fill(tf.shape(inputs["decision_phase"]), -1)
         ),
         tf.int32,
+    )
+    labels["boundary_event"] = (
+        tf.cast(parsed[BOUNDARY_FIELD], tf.int32)
+        if BOUNDARY_FIELD in parsed
+        else tf.fill(tf.shape(labels["win_action"]), -1)
     )
     labels["reference_inputs"] = {
         name: decoded["reference/" + name] for name in REFERENCE_INPUTS
@@ -358,6 +455,14 @@ def decode_batch(parsed):
     return inputs, labels
 
 
+def compatible_input_schema(schema):
+    current = _native_collection.INPUTS
+    legacy = {
+        name: spec for name, spec in current.items() if name != "rb1_riichi"
+    }
+    return schema in (current, legacy)
+
+
 def validate_summary(data):
     summary = json.loads(
         (pathlib.Path(data) / "dataset_summary.json").read_text()
@@ -367,5 +472,10 @@ def validate_summary(data):
         "label_schema": LABELS,
         "reference_schema": REFERENCE_INPUTS,
     }.items():
-        if name not in summary or summary[name] != expected:
+        matches = (
+            compatible_input_schema(summary.get(name))
+            if name == "input_schema"
+            else summary.get(name) == expected
+        )
+        if not matches:
             raise ValueError(f"dataset {name} requires regeneration")

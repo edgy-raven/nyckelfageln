@@ -32,16 +32,14 @@ Human restoration also exposes post-call discards, preserves recorded meld
 ordering, and consumes kan-dora reveals at the prepared-record boundary.
 Forking with `shuffle_remaining=True` reshuffles all unseen tiles, including
 unrevealed dora/ura, while preserving root hands and revealed indicators.
-Dataset preparation verifies restored feature parity before saving roots.
 `NativeRoot.dumps()` and `NativeRoot.loads(bytes)` preserve the complete pending
 state, including simultaneous requests, legal choices, public history, furiten,
-wall and recorded hands. Loading does not replay events. The dataset's
-`root-states/` store compresses these snapshots by hand; training loads and forks
-them directly. Serialized rows require the matching packed input schema.
+wall and recorded hands. Loading does not replay events. Serialized rows require the matching packed input schema. Current training
+collects complete games and does not require a recorded-root store.
 
 `NativeCollector.log_slice(game, begin, end)` returns the half-open event
-range as JSON. Frozen-reference replay uses this to apply only new events,
-without repeatedly serializing and parsing the complete history.
+range as JSON. This supports incremental replay inspection without repeatedly serializing
+and parsing the complete history.
 
 ## Input tensors
 
@@ -138,15 +136,30 @@ accepted riichi include it. No-yaku dama can have a legal menzen-tsumo range
 and no legal ron range. One-shanten searches preserve the action's declaration
 state rather than assuming a later riichi.
 
+`rb1_riichi[37]` uses bit 0 for sensei eligibility and bit 1 for chase
+eligibility. Five publicly live winning copies form a good wait. A wait
+with a live simple (2–8) needs three total live winning copies. Values are
+the lowest nondealer ron value across live variants, excluding honba,
+ippatsu and ura. Chase eligibility requires a good wait or a riichi value
+of at least 7,700. Both flags exclude dama worth 12,000 or more. Sensei eligibility additionally requires a good wait or at least one extra
+han beyond riichi. Dama worth 5,200 or more requires a good wait; at 7,700
+or more it requires fewer than six discards with a good wait, or six to eleven
+discards with at least ten live winning copies. The actor applies sensei
+eligibility without a public threat. Under threat it applies chase eligibility
+when last, or when the lead over the relevant comparison player is at most
+12,000 points (second place when leading, fourth otherwise). Two learned
+scalar coefficients convert these flags into riichi-logit corrections.
+
 Collector requests also expose `reference_dora_tile_id` and
 `reference_dora_valid`, each `[B,5]` int8 bytes, to preserve ordered indicator
-slots for a frozen reference policy. These sidebands are separate from learned
+slots for record compatibility and riichi-prior reconstruction. These sidebands are separate from learned
 inputs, which contain dora multiplicities.
 
 Datasets, native libraries and exports must agree on the complete schema.
-Rebuild records from source after a schema change; changing summary metadata
-does not convert serialized values. Existing exports retain their own input
-contracts.
+The record reader recreates missing or outdated RB1 flags from the
+recorded hand, public availability and indicators. Stored post-call
+rows retain their existing width because an accepted call rules out riichi.
+Existing exports retain their own input contracts.
 
 ## Collector interface
 

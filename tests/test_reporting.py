@@ -44,3 +44,16 @@ def test_reporting_resume_keeps_complete_rows_and_replaces_partial_tail(
     )
     assert path.read_bytes().startswith(preserved)
     assert json.loads(path.read_text().splitlines()[-1])["step"] == 12
+
+
+def test_rolling_throughput_and_stage_eta_exclude_duplicate_reports():
+    progress = reporting.Throughput()
+    assert progress.update(0, 0, 1000) == {}
+    assert progress.update(100, 1, 1000) == {}
+    metrics = progress.update(200, 2, 1000)
+    assert metrics["positions_per_second"] == 100
+    assert metrics["stage_eta_seconds"] == 8
+    assert progress.update(200, 20, 1000) == metrics
+    metrics = progress.update(1000, 10, 1000)
+    assert metrics["positions_per_second"] == 100
+    assert metrics["stage_eta_seconds"] == 0

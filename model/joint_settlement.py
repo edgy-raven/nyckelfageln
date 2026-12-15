@@ -10,7 +10,7 @@ import numpy
 import tensorflow as tf
 
 from log_dataset import scoring
-from model import losses, payment_scoring
+from model import losses, outcomes, payment_scoring
 
 DEPOSITS = numpy.array(
     [[(mask >> seat) & 1 for seat in range(4)] for mask in range(16)],
@@ -43,7 +43,7 @@ DRAW_EVENTS = numpy.array([i for i, row in enumerate(EVENTS) if row[0] == 2])
 BASE_VALUES = numpy.array(
     sorted(
         {
-            8000 * fu if han == 0 else payment_scoring.basic_points(han, fu)
+            8000 * fu if han == 0 else outcomes.basic_points(han, fu)
             for han, fu in payment_scoring.SCORES
         }
     ),
@@ -52,7 +52,7 @@ BASE_VALUES = numpy.array(
 SCORE_TO_BASE = numpy.array(
     [
         BASE_VALUES
-        == (8000 * fu if han == 0 else payment_scoring.basic_points(han, fu))
+        == (8000 * fu if han == 0 else outcomes.basic_points(han, fu))
         for han, fu in payment_scoring.SCORES
     ],
     numpy.float32,
@@ -236,7 +236,7 @@ def settlement_support():
 
 
 SUPPORT, TRANSFERS, SELECTORS, HONBA = settlement_support()
-CLASSES = payment_scoring.payment_classes(TRANSFERS)
+CLASSES = outcomes.payment_classes(TRANSFERS)
 COEFFICIENTS = numpy.array(
     [
         [int(recipient == seat) - int(payer == seat) for seat in range(4)]
@@ -496,7 +496,87 @@ def event_legal(inputs):
     legal &= (kind != 4)[None, :, None] | tf.reduce_any(
         tf.gather(legal, DRAW_EVENTS, axis=1), axis=1
     )[:, None]
+    if "immediate_branch" in inputs:
+        immediate = inputs["immediate_branch"]
+        survival_bank = tf.reduce_all(
+            deposits[None, None] | ~inputs["resolved_deposits"][:, None, None],
+            -1,
+        )
+        legal &= tf.where(
+            immediate[:, None, None],
+            inputs["immediate_bank_legal"]
+            & inputs["immediate_event_legal"][..., None],
+            survival_bank,
+        )
     return legal
+
+
+def survival_event_support(inputs):
+    """Existence of a legal bank assignment without enumerating 16 banks.
+
+    Survival has no last-discard restriction. The smallest required deposit
+    set witnesses feasibility; every superset only adds constraints. All 16
+    readiness masks exist, so nagashi has feasible draw support whenever its
+    required deposits are allowed.
+    """
+    kind = tf.constant([event[0] for event in EVENTS])
+    payer = tf.constant([event[1] for event in EVENTS])
+    ready = tf.constant(DEPOSITS, tf.bool)
+    preempted = (kind[:, None] == 0) & (payer[:, None] == tf.range(4)[None])
+    required = (
+        inputs["deposit_required"][:, None] & ~preempted[None]
+    ) | inputs["resolved_deposits"][:, None]
+    legal = tf.reduce_all(~required | inputs["deposit_allowed"][:, None], -1)
+    event_ready = tf.gather(
+        ready, tf.constant([event[3] % 16 for event in EVENTS])
+    )
+    legal &= (kind != 2)[None] | tf.reduce_all(
+        ~(required | inputs["tenpai_required"][:, None]) | event_ready[None],
+        -1,
+    )
+    abort_required = (
+        inputs["deposit_required"][:, None] & ~tf.eye(4, dtype=tf.bool)[None]
+    ) | inputs["resolved_deposits"][:, None]
+    legal |= (kind == 3)[None] & tf.reduce_any(
+        tf.reduce_all(~abort_required | inputs["deposit_allowed"][:, None], -1),
+        -1,
+    )[:, None]
+    claims = tf.gather(ready, tf.constant([event[2] for event in EVENTS]))
+    return legal & (
+        (kind != 4)[None]
+        | tf.reduce_all(~claims[None] | inputs["nagashi_allowed"][:, None], -1)
+    )
+
+
+def branch_inputs(inputs, immediate):
+    """The branch fixes declaration timing, not future ron eligibility."""
+    return {
+        **inputs,
+        "immediate_branch": tf.cast(immediate, tf.bool),
+        # Survival permits every later ending. Immediate support is supplied
+        # explicitly by the boundary model and deposit masks.
+        "ending_draw_kind": tf.zeros_like(inputs["ending_draw_kind"]),
+    }
+
+
+def conditional_factors(inputs, immediate, event=None):
+    result = branch_inputs(inputs, immediate)
+    for name in ("score_logits", "pao_logits", "deposit_logits"):
+        result[name] = tf.where(
+            immediate[:, None, None], inputs["immediate_" + name], inputs[name]
+        )
+    result["score_probability"] = tf.nn.softmax(result["score_logits"])
+    if event is not None:
+        legal = event_legal(result)
+        survival = tf.nn.softmax(
+            tf.where(tf.reduce_any(legal, -1), result["event_logits"], -1e9)
+        )
+        result["fixed_event_probability"] = tf.where(
+            immediate[:, None],
+            tf.one_hot(event - 1, len(EVENTS)),
+            survival,
+        )
+    return result
 
 
 def event_probabilities(inputs):
@@ -507,6 +587,8 @@ def event_probabilities(inputs):
     event = tf.nn.softmax(
         tf.where(tf.reduce_any(legal, -1), inputs["event_logits"], -1e9)
     )
+    if "fixed_event_probability" in inputs:
+        event = inputs["fixed_event_probability"]
     return event, deposit, legal
 
 
@@ -573,7 +655,7 @@ def observed_support(labels, inputs):
     """Label-compatible score atoms and public event/deposit support."""
     legal = event_legal(inputs)
     amounts = tf.gather(
-        tf.constant(payment_scoring.PAYMENT_VALUES, tf.int32),
+        tf.constant(outcomes.PAYMENT_VALUES, tf.int32),
         tf.maximum(labels["payment"][:, :24], 0),
     )
     targets = tf.gather(amounts, CLAIM_CELLS, axis=1)
@@ -698,26 +780,7 @@ def observed_terms(labels, inputs, mean=losses.mean_valid, support=None):
     likelihood = tf.reduce_sum(
         tf.where(support["matches"], probability, 0.0), (1, 2)
     )
-    nagashi = tf.constant(
-        [
-            [kind == 4 and bool(winners & (1 << seat)) for seat in range(4)]
-            for kind, _, winners, _ in EVENTS
-        ]
-    )
-    targets = tf.reduce_any(
-        support["compatible"][..., None] & nagashi[None], axis=1
-    )
-    logits = tf.where(
-        tf.reduce_any(support["legal"], -1), inputs["event_logits"], -1e9
-    )
-    nagashi_loss = tf.reduce_logsumexp(logits, -1)[
-        :, None
-    ] - tf.reduce_logsumexp(
-        tf.where(nagashi[None] == targets[:, None], logits[..., None], -1e9),
-        axis=1,
-    )
     return {
-        "nagashi_loss": mean(tf.reduce_mean(nagashi_loss, -1), supported),
         "payment_nll": mean(
             -tf.math.log(tf.maximum(likelihood, 1e-30)), supported
         ),
@@ -806,6 +869,8 @@ def expectation(probability, values):
 @tf.function(jit_compile=True)
 def prepare_supervision(inputs, labels):
     """Prepare fixed support and compact observed targets in one batch."""
+    if "boundary_event" in labels:
+        inputs = branch_inputs(inputs, labels["boundary_event"] > 0)
     support = observed_support(labels, inputs)
     target, identified = observed_payoff(labels, inputs, support=support)
     return {
@@ -874,11 +939,9 @@ def continuation_forecast(
 
 
 def policy_objective(st3, probability):
-    """Normalized ST3 plus first-place reward and fourth-place penalty."""
-    return (
-        st3 / payment_scoring.OBJECTIVE_ST3_SCALE
-        + probability[..., 0]
-        - probability[..., 3]
+    """Double relative ST3 influence while retaining its original scale."""
+    return st3 / outcomes.OBJECTIVE_ST3_SCALE + 0.5 * (
+        probability[..., 0] - probability[..., 3]
     )
 
 
@@ -898,7 +961,7 @@ def post_hand_forecast(scores, ranks, next_dealer, next_hand, terminal, pot):
         axis=-2,
     )
     smooth, probability = continuation_values(scores, rounds, dealerships)
-    offsets = tf.constant(payment_scoring.SAINT3_JADE_SOUTH_OFFSETS, tf.float32)
+    offsets = tf.constant(outcomes.SAINT3_JADE_SOUTH_OFFSETS, tf.float32)
     terminal_points = scores[..., 0] + tf.where(ranks[..., 0] == 0, pot, 0.0)
     exact = tf.math.ceil(
         (terminal_points - 25000) / 1000 + tf.gather(offsets, ranks[..., 0])
@@ -936,9 +999,7 @@ def continuation_values(scores, rounds, dealerships):
         + 0.5
         + tf.reduce_sum(
             probability
-            * tf.constant(
-                payment_scoring.SAINT3_JADE_SOUTH_OFFSETS, tf.float32
-            ),
+            * tf.constant(outcomes.SAINT3_JADE_SOUTH_OFFSETS, tf.float32),
             -1,
         )
     ), probability
@@ -948,7 +1009,7 @@ def marginals(outputs):
     """Class marginals; four state-dependent atoms encode the bank exactly."""
     probability = outputs["joint_probability"]
     batch = tf.shape(probability)[0]
-    count = len(payment_scoring.PAYMENT_VALUES) + 4
+    count = len(outcomes.PAYMENT_VALUES) + 4
     base = tf.reduce_sum(probability, -1)
     transfers = tf.reshape(
         tf.math.unsorted_segment_sum(
@@ -994,7 +1055,7 @@ def marginals(outputs):
     deposits = tf.constant(DEPOSITS, tf.int32)
     bank_classes = tf.where(
         winner[:, None] > 0,
-        len(payment_scoring.PAYMENT_VALUES)
+        len(outcomes.PAYMENT_VALUES)
         + tf.reduce_sum(deposits, -1)[None, :, None]
         - deposits[None],
         1 - deposits[None],
@@ -1020,11 +1081,8 @@ def payment_values(inputs):
     return tf.concat(
         [
             tf.broadcast_to(
-                tf.constant(payment_scoring.PAYMENT_VALUES, tf.float32),
-                [
-                    tf.shape(inputs["pot"])[0],
-                    len(payment_scoring.PAYMENT_VALUES),
-                ],
+                tf.constant(outcomes.PAYMENT_VALUES, tf.float32),
+                [tf.shape(inputs["pot"])[0], len(outcomes.PAYMENT_VALUES)],
             ),
             inputs["pot"][:, None] + 1000 * tf.range(4, dtype=tf.float32)[None],
         ],
@@ -1033,7 +1091,13 @@ def payment_values(inputs):
 
 
 def payment_labels(
-    points, public, *, ending_kind, ending_tenpai, ending_source
+    points,
+    public,
+    *,
+    ending_kind,
+    ending_tenpai,
+    ending_source,
+    boundary_event=None,
 ):
     """Map transfers; -1 denotes a known win with unknown payment amount."""
     matches = (
@@ -1059,6 +1123,11 @@ def payment_labels(
             tf.argmax(tf.cast(matches, tf.float32), -1, output_type=tf.int32),
         ),
         "pot": public["pot"],
+        **(
+            {"boundary_event": tf.cast(boundary_event, tf.int32)}
+            if boundary_event is not None
+            else {}
+        ),
         "round_end_kind": tf.cast(ending_kind, tf.int32),
         "round_end_source": tf.cast(ending_source, tf.int32),
         "round_end_tenpai": tf.cast(ending_tenpai, tf.int32),
@@ -1070,7 +1139,7 @@ def settlement_moments(outputs):
     net = (
         tf.linalg.matmul(
             tf.gather(
-                tf.constant(payment_scoring.PAYMENT_VALUES, tf.float32),
+                tf.constant(outcomes.PAYMENT_VALUES, tf.float32),
                 outputs["joint_classes"],
             ),
             tf.constant(COEFFICIENTS),

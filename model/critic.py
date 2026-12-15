@@ -9,6 +9,7 @@ from log_dataset import scoring
 from model import (
     actions,
     beliefs,
+    boundary,
     head_features,
     input_features,
     joint_settlement,
@@ -17,9 +18,6 @@ from model import (
 )
 
 STATISTICS_CHUNK = 128
-# Frozen 2,048-row reference calibration: 5.3469339609 / 0.5389408991.
-# Units are nats per squared J, never raw mahjong points squared.
-Q_MSE_TO_NLL = 9.921187963468466
 EVENT_READOUTS = numpy.array(
     [
         [
@@ -75,7 +73,7 @@ def public_inputs(features, selected=None):
         "deposit_allowed": ~opened
         & (features["riichi_state"] != 2)
         & (
-            tf.gather(
+            input_features.gather(
                 features["scores"],
                 tf.cast(features["seat_wind"], tf.int32),
                 batch_dims=1,
@@ -111,13 +109,15 @@ def public_inputs(features, selected=None):
     public = {
         name: tf.gather(value, selected[:, 0]) for name, value in public.items()
     }
-    response = tf.gather(features["decision_phase"], selected[:, 0]) == 1
+    response = (
+        input_features.gather(features["decision_phase"], selected[:, 0]) == 1
+    )
     hands = tf.stack(
         [
             selected[:, 0],
             tf.cast(
-                tf.gather_nd(
-                    actions.candidate_hand_indices(features), selected
+                input_features.gather(
+                    actions.candidate_hand_indices(features), selected, nd=True
                 ),
                 tf.int32,
             ),
@@ -147,7 +147,7 @@ def public_inputs(features, selected=None):
     )
     candidate_bonus = tf.reduce_sum(
         meld_tile_counts(melds)
-        * tf.gather(
+        * input_features.gather(
             tf.cast(features["dora_multiplicity"], tf.float32), selected[:, 0]
         )
         + melds[..., 5],
@@ -156,7 +156,9 @@ def public_inputs(features, selected=None):
     for name, values in (
         (
             "public_fu",
-            tf.gather_nd(tf.cast(features["candidate_fu"], tf.float32), hands),
+            input_features.gather(
+                tf.cast(features["candidate_fu"], tf.float32), hands, nd=True
+            ),
         ),
         ("public_bonus", candidate_bonus),
     ):
@@ -175,7 +177,8 @@ def public_inputs(features, selected=None):
         ),
     )
     trigger = tf.cast(
-        tf.gather(features["trigger_tile_id"], selected[:, 0]), tf.int32
+        input_features.gather(features["trigger_tile_id"], selected[:, 0]),
+        tf.int32,
     )
     completes_pao = (
         response
@@ -199,7 +202,9 @@ def public_inputs(features, selected=None):
         tf.where(
             completes_pao & (public["pao_payer"][:, 0] < 0),
             tf.cast(
-                tf.gather(features["trigger_source"], selected[:, 0]),
+                input_features.gather(
+                    features["trigger_source"], selected[:, 0]
+                ),
                 tf.int32,
             ),
             public["pao_payer"][:, 0],
@@ -214,7 +219,10 @@ def public_inputs(features, selected=None):
         # is accepted. Hypothetical call features remain in learned context.
         public[name] &= ~(
             response[:, None]
-            & (tf.gather(features["riichi_state"], selected[:, 0]) == 1)
+            & (
+                input_features.gather(features["riichi_state"], selected[:, 0])
+                == 1
+            )
         )
     # Only an unconditional own discard can force a draw at this boundary.
     # Response passes still await opponents' claims, including last-tile ron.
@@ -237,12 +245,13 @@ def public_inputs(features, selected=None):
     )
     tile = tf.where(selected[:, 1] < 111, selected[:, 1] % 37, 0)
     abort = (
-        tf.gather_nd(
+        input_features.gather(
             features["discard_abort"],
             tf.stack(
                 [selected[:, 0], tf.cast(declaration, tf.int32), tile],
                 axis=1,
             ),
+            nd=True,
         )
         > 0
     )
@@ -291,7 +300,9 @@ def public_inputs(features, selected=None):
         [
             tf.range(tf.shape(selected)[0]),
             tf.cast(
-                tf.gather(features["trigger_source"], selected[:, 0]),
+                input_features.gather(
+                    features["trigger_source"], selected[:, 0]
+                ),
                 tf.int32,
             ),
         ],
@@ -308,7 +319,12 @@ def public_inputs(features, selected=None):
         2,
         tf.where(
             discard
-            & (tf.gather(features["live_wall_count"], selected[:, 0]) == 0),
+            & (
+                input_features.gather(
+                    features["live_wall_count"], selected[:, 0]
+                )
+                == 0
+            ),
             1,
             0,
         ),
@@ -316,9 +332,10 @@ def public_inputs(features, selected=None):
     public["ending_tenpai"] = tf.concat(
         [
             tf.cast(
-                tf.gather_nd(
+                input_features.gather(
                     features["discard_action_all_shanten"],
                     tf.stack([selected[:, 0], tile], axis=1),
+                    nd=True,
                 )
                 == 1,
                 tf.int32,
@@ -327,6 +344,11 @@ def public_inputs(features, selected=None):
         ],
         axis=1,
     )
+    public["immediate_event_legal"] = boundary.legal(features, selected)[:, 1:]
+    public["immediate_bank_legal"] = boundary.immediate_deposit_legal(
+        features, selected
+    )
+    public["resolved_deposits"] = boundary.resolved_deposits(features, selected)
     return public
 
 
@@ -353,29 +375,35 @@ class PublicContext(tf.keras.layers.Layer):
                     8,
                 ),
                 tf.cast(
-                    tf.gather(inputs["riichi_state"], selected[:, 0]),
+                    input_features.gather(
+                        inputs["riichi_state"], selected[:, 0]
+                    ),
                     tf.float32,
                 )
                 / 2,
                 tf.cast(
-                    tf.gather(inputs["ippatsu_alive"], selected[:, 0]),
+                    input_features.gather(
+                        inputs["ippatsu_alive"], selected[:, 0]
+                    ),
                     tf.float32,
                 ),
                 tf.cast(
-                    tf.gather(
+                    input_features.gather(
                         inputs["opponent_called_tile_count"], selected[:, 0]
                     ),
                     tf.float32,
                 )
                 / 16,
                 tf.cast(
-                    tf.gather(inputs["opponent_discard_count"], selected[:, 0]),
+                    input_features.gather(
+                        inputs["opponent_discard_count"], selected[:, 0]
+                    ),
                     tf.float32,
                 )
                 / 24,
                 tf.one_hot(
                     tf.cast(
-                        tf.gather(
+                        input_features.gather(
                             inputs["dealer_relative_seat"], selected[:, 0]
                         ),
                         tf.int32,
@@ -384,7 +412,10 @@ class PublicContext(tf.keras.layers.Layer):
                 ),
                 *[
                     tf.cast(
-                        tf.gather_nd(inputs[name], tile_indices), tf.float32
+                        input_features.gather(
+                            inputs[name], tile_indices, nd=True
+                        ),
+                        tf.float32,
                     )[:, None]
                     * has_tile
                     / 4
@@ -395,7 +426,9 @@ class PublicContext(tf.keras.layers.Layer):
                 ],
                 tf.reshape(
                     tf.cast(
-                        tf.gather(inputs["riichi_push_count"], selected[:, 0]),
+                        input_features.gather(
+                            inputs["riichi_push_count"], selected[:, 0]
+                        ),
                         tf.float32,
                     ),
                     (-1, 16),
@@ -414,9 +447,10 @@ class HandContext(tf.keras.layers.Layer):
             [
                 selected[:, 0],
                 tf.cast(
-                    tf.gather_nd(
+                    input_features.gather(
                         actions.candidate_hand_indices(inputs),
                         selected,
+                        nd=True,
                     ),
                     tf.int32,
                 ),
@@ -427,19 +461,23 @@ class HandContext(tf.keras.layers.Layer):
             tf.cast(input_features.candidate_melds(inputs), tf.float32), hands
         )
         red = tf.reduce_sum(
-            tf.gather_nd(
-                tf.cast(inputs["candidate_hand_red"], tf.float32), hands
+            input_features.gather(
+                tf.cast(inputs["candidate_hand_red"], tf.float32),
+                hands,
+                nd=True,
             ),
             axis=-1,
         ) + tf.reduce_sum(melds[:, :, 5], axis=-1)
-        counts = tf.gather_nd(
-            tf.cast(inputs["candidate_hand_counts"], tf.float32), hands
+        counts = input_features.gather(
+            tf.cast(inputs["candidate_hand_counts"], tf.float32), hands, nd=True
         ) + meld_tile_counts(melds)
         dora = (
             tf.reduce_sum(
                 counts
                 * tf.cast(
-                    tf.gather(inputs["dora_multiplicity"], selected[:, 0]),
+                    input_features.gather(
+                        inputs["dora_multiplicity"], selected[:, 0]
+                    ),
                     tf.float32,
                 ),
                 axis=-1,
@@ -453,7 +491,7 @@ class HandContext(tf.keras.layers.Layer):
                         dora,
                         red,
                         tf.cast(
-                            tf.gather(
+                            input_features.gather(
                                 inputs["live_wall_count"], selected[:, 0]
                             ),
                             tf.float32,
@@ -462,7 +500,7 @@ class HandContext(tf.keras.layers.Layer):
                         tf.reduce_sum(
                             4
                             - tf.cast(
-                                tf.gather(
+                                input_features.gather(
                                     inputs["known_unavailable_counts"],
                                     selected[:, 0],
                                 ),
@@ -497,7 +535,7 @@ class PlayerContext(tf.keras.layers.Layer):
                 ),
                 tf.concat(
                     [
-                        tf.gather(
+                        input_features.gather(
                             input_features.field_features(
                                 name, inputs[name], inputs
                             ),
@@ -520,7 +558,7 @@ class PlayerContext(tf.keras.layers.Layer):
                         ),
                         *[
                             tf.cast(
-                                tf.gather(
+                                input_features.gather(
                                     inputs[name],
                                     tf.cast(inputs["seat_wind"], tf.int32) + 27,
                                     axis=1,
@@ -580,11 +618,14 @@ class PlayerContext(tf.keras.layers.Layer):
             ],
             axis=-1,
         )
-        response = tf.gather(inputs["decision_phase"], selected[:, 0]) == 1
+        response = (
+            input_features.gather(inputs["decision_phase"], selected[:, 0]) == 1
+        )
         source = tf.where(
             response,
             tf.cast(
-                tf.gather(inputs["trigger_source"], selected[:, 0]), tf.int32
+                input_features.gather(inputs["trigger_source"], selected[:, 0]),
+                tf.int32,
             ),
             0,
         )
@@ -596,10 +637,18 @@ class PlayerContext(tf.keras.layers.Layer):
                 tf.cast(
                     active_discard[:, None]
                     & (
-                        tf.gather(inputs["live_wall_count"], selected[:, 0]) > 0
+                        input_features.gather(
+                            inputs["live_wall_count"], selected[:, 0]
+                        )
+                        > 0
                     )[:, None]
                     & (tf.range(4)[None] == (source[:, None] + 1) % 4)
-                    & (tf.gather(inputs["riichi_state"], selected[:, 0]) == 0),
+                    & (
+                        input_features.gather(
+                            inputs["riichi_state"], selected[:, 0]
+                        )
+                        == 0
+                    ),
                     tf.float32,
                 )[..., None],
                 tf.cast(
@@ -638,19 +687,12 @@ class BeliefContext(tf.keras.layers.Layer):
                 BELIEF_SHAPES,
             )
         ]
-        classes = tf.cast(tf.range(BELIEF_SHAPES[2][-1]), tf.float32)
-        mean = tf.reduce_sum(counts * classes, -1)
-        variance = tf.maximum(
-            0.0,
-            tf.reduce_sum(counts * tf.square(classes), -1) - tf.square(mean),
-        )
         return tf.concat(
             [
                 shanten,
                 shanten[..., :1] * ukeire[:, :, 0],
                 tf.reduce_sum(shanten[..., None] * ukeire, axis=2),
-                mean / 4,
-                variance / 4,
+                counts,
                 -tf.reduce_sum(
                     tf.math.xlogy(shanten, tf.maximum(shanten, 1e-6)),
                     -1,
@@ -708,8 +750,17 @@ class ResultAttention(tf.keras.layers.Layer):
 class PaymentCritic(tf.keras.Model):
     """Predict action-conditioned hand events, scores and deposits."""
 
-    def __init__(self, belief_offset, player_width, engineered_width):
-        super().__init__(dtype="float32", autocast=False)
+    def __init__(
+        self,
+        belief_offset,
+        player_width,
+        engineered_width,
+    ):
+        super().__init__(
+            name=("payment_critic"),
+            dtype="float32",
+            autocast=False,
+        )
         self.player_width = player_width
         self.engineered_width = engineered_width
         self.state = tf.keras.layers.Dense(
@@ -756,7 +807,11 @@ class PaymentCritic(tf.keras.Model):
                 tf.keras.layers.Dense(
                     128, activation="gelu", name="hidden", dtype="float32"
                 ),
-                tf.keras.layers.Dense(1, name="value", dtype="float32"),
+                tf.keras.layers.Dense(
+                    (len(joint_settlement.EVENTS) + 1),
+                    name="value",
+                    dtype="float32",
+                ),
             ],
             name="action_q",
         )
@@ -773,7 +828,54 @@ class PaymentCritic(tf.keras.Model):
             len(payment_scoring.SCORES), dtype="float32", name="total_score"
         )
 
+        self.q_fusion = tf.keras.Sequential(
+            [
+                tf.keras.layers.LayerNormalization(
+                    name="fusion_norm", dtype="float32"
+                ),
+                tf.keras.layers.Dense(
+                    768,
+                    activation="gelu",
+                    name="fusion_hidden",
+                    dtype="float32",
+                ),
+                tf.keras.layers.Dense(
+                    384,
+                    kernel_initializer="zeros",
+                    name="fusion_output",
+                    dtype="float32",
+                ),
+            ],
+            name="early_q_fusion",
+        )
+
+        self.boundary_gate = tf.keras.layers.Dense(
+            len(joint_settlement.EVENTS) + 1,
+            kernel_initializer="zeros",
+            name="boundary_gate",
+            dtype="float32",
+        )
+        self.immediate_score = tf.keras.layers.Dense(
+            len(payment_scoring.SCORES),
+            name="immediate_score",
+            dtype="float32",
+        )
+        self.immediate_deposit = tf.keras.layers.Dense(
+            1,
+            name="immediate_deposit",
+            dtype="float32",
+        )
+        self.immediate_pao = tf.keras.layers.Dense(
+            1,
+            name="immediate_pao",
+            dtype="float32",
+        )
+
+    def build(self, input_shape):
+        super().build(input_shape)
+
     def context(self, state):
+        state = state[:, :-512]
         state = tf.cast(state, tf.float32)
         hidden = self.state(state[:, : -4 * self.player_width])
         for layer in self.refinement:
@@ -807,7 +909,7 @@ class PaymentCritic(tf.keras.Model):
             [
                 [
                     [
-                        float(bool(wins & (1 << seat))),
+                        float(bool(winners & (1 << seat))),
                         float(kind < 2 and source == seat),
                         float(
                             ready if kind == 4 else bool(ready & (1 << seat))
@@ -815,7 +917,9 @@ class PaymentCritic(tf.keras.Model):
                     ]
                     for seat in range(4)
                 ]
-                for kind, source, wins, ready in joint_settlement.READOUT_EVENTS
+                for kind, source, winners, ready in (
+                    joint_settlement.READOUT_EVENTS
+                )
             ],
             tf.float32,
         )
@@ -841,7 +945,9 @@ class PaymentCritic(tf.keras.Model):
         return self.result_attention(events), roles
 
     def q_inputs(self, state, events):
-        return tf.concat(
+        actor_state = state[:, -512:]
+        state = state[:, :-512]
+        inputs = tf.concat(
             [
                 tf.reshape(
                     events, [-1, len(joint_settlement.READOUT_EVENTS) * 32]
@@ -855,13 +961,81 @@ class PaymentCritic(tf.keras.Model):
             axis=-1,
         )
 
-    def action_q(self, state):
-        """Direct J prediction from the shared post-outcome-attention tokens."""
+        inputs = tf.concat([inputs, actor_state], axis=-1)
+        return inputs
+
+    def q_events(self, state, hidden, players):
+        hidden = hidden + self.q_fusion(
+            tf.concat([hidden, state[:, -512:]], axis=-1)
+        )
+        return self.event_contexts(hidden, players)[0]
+
+    def split_state(self, state):
+        width = len(joint_settlement.EVENTS) + 1
+        return (
+            state[:, : -(width + 3)],
+            state[:, -width:] > 0,
+            state[:, -(width + 3) : -width],
+        )
+
+    def value_components(
+        self, state, hidden, players, legal, ron, include_q=True
+    ):
+        events = self.q_events(state, hidden, players)
+        value_inputs = self.q_inputs(state, events)
+        if not self.q_head.built:
+            self.q_head.build(value_inputs.shape)
+        value_hidden = self.q_head.layers[0](value_inputs)
+        logits = self.boundary_gate(tf.concat([value_hidden, ron], axis=-1))
+        masked = tf.where(legal, logits, -1e9)
+        probability = tf.nn.softmax(masked) * tf.cast(legal, tf.float32)
+        result = {
+            "boundary_logits": masked,
+            "boundary_legal": legal,
+            "boundary_probability": probability,
+        }
+        if include_q:
+            values = self.q_head.layers[1](value_hidden)
+            result["conditional_q"] = values
+            result["action_q"] = tf.reduce_sum(
+                tf.stop_gradient(probability) * values, axis=-1
+            )
+        return result
+
+    def action_components(self, state):
+        state, legal, ron = self.split_state(state)
         hidden, players = self.context(state)
-        events, _ = self.event_contexts(hidden, players)
-        return self.q_head(self.q_inputs(state, events))[:, 0]
+        return self.value_components(state, hidden, players, legal, ron)
+
+    def policy_components(self, state, survival_legal, include_q=True):
+        """Outcome beliefs; impossible survival has no conditional law."""
+        state, legal, ron = self.split_state(state)
+        hidden, players = self.context(state)
+        components = self.value_components(
+            state=state,
+            hidden=hidden,
+            players=players,
+            legal=legal,
+            ron=ron,
+            include_q=include_q,
+        )
+        event, _ = self.event_contexts(hidden, players)
+        logits = tf.linalg.matmul(
+            self.event(event)[..., 0],
+            tf.constant(EVENT_READOUTS),
+            transpose_b=True,
+        )
+        components["survival_event_probability"] = tf.nn.softmax(
+            tf.where(survival_legal, logits, -1e9)
+        ) * tf.cast(legal[:, :1], tf.float32)
+        return components
+
+    def action_q(self, state):
+        """Shared immediate-ending/survival mixture in fixed J units."""
+        return self.action_components(state)["action_q"]
 
     def event_logits(self, state):
+        state, _, _ = self.split_state(state)
         hidden, players = self.context(state)
         event, _ = self.event_contexts(hidden, players)
         return tf.linalg.matmul(
@@ -870,13 +1044,14 @@ class PaymentCritic(tf.keras.Model):
             transpose_b=True,
         )
 
-    def distributions(self, inputs, training=False, seed=None):
+    def distributions(self, inputs):
         """Scored ron/tsumo events, exhaustive masks, abort and bank deposits.
 
         Twelve ron claimant slots plus four tsumo winners. All three tsumo
         payer shares use exactly the same total han/fu distribution.
         """
-        hidden, players = self.context(inputs["state"])
+        state, boundary_legal, ron = self.split_state(inputs["state"])
+        hidden, players = self.context(state)
         shares = [
             cell if cell < 12 else 12 + row[2]
             for cell, row in enumerate(scoring.CELLS[:24])
@@ -905,7 +1080,7 @@ class PaymentCritic(tf.keras.Model):
                         tf.float32,
                     )[None, :, None],
                     *[
-                        tf.gather(
+                        input_features.gather(
                             tf.cast(inputs[name], tf.float32),
                             [
                                 scoring.CELLS[cell][2]
@@ -938,7 +1113,7 @@ class PaymentCritic(tf.keras.Model):
         # One total han/fu distribution per claim; tsumo payer shares use
         # the same winning-hand prediction and exact payment conversion.
         raw_score = tf.gather(
-            self.total_score(losses.head_dropout(cells, training, seed)),
+            self.total_score(cells),
             shares,
             axis=1,
         )
@@ -953,7 +1128,7 @@ class PaymentCritic(tf.keras.Model):
         )
         score_logits = tf.where(
             (
-                tf.gather(
+                input_features.gather(
                     inputs["pao_payer"],
                     [cell[2] for cell in scoring.CELLS[:24]],
                     axis=1,
@@ -965,15 +1140,13 @@ class PaymentCritic(tf.keras.Model):
             -1e9,
         )
         event, roles = self.event_contexts(hidden, players)
-        action_q = self.q_head(self.q_inputs(inputs["state"], event))[:, 0]
+        components = self.value_components(
+            state, hidden, players, boundary_legal, ron
+        )
         # Four nagashi readouts generate all nonempty qualifier masks.
         # Sum log-odds; pooled contexts only condition the shared bank law.
         event_logits = tf.linalg.matmul(
-            self.event(
-                losses.head_dropout(
-                    event, training, None if seed is None else seed + [0, 1]
-                )
-            )[..., 0],
+            self.event(event)[..., 0],
             tf.constant(EVENT_READOUTS),
             transpose_b=True,
         )
@@ -1020,7 +1193,7 @@ class PaymentCritic(tf.keras.Model):
                             [tf.shape(cells)[0], 16, 4, 2],
                         ),
                         tf.cast(
-                            tf.gather(
+                            input_features.gather(
                                 inputs["pao_trigger"],
                                 [
                                     scoring.CELLS[cell][2]
@@ -1036,14 +1209,10 @@ class PaymentCritic(tf.keras.Model):
                 )
             )
         )
-        pao_logits = self.pao(
-            losses.head_dropout(
-                pao_hidden, training, None if seed is None else seed + [0, 2]
-            )
-        )[..., 0]
+        pao_logits = self.pao(pao_hidden)[..., 0]
         # Winner-as-payer denotes ordinary allocation. Established public
         # liability is deterministic; only future responsibility is learned.
-        known_payer = tf.gather(
+        known_payer = input_features.gather(
             inputs["pao_payer"],
             [scoring.CELLS[cell][2] for cell in joint_settlement.SCORE_HEADS],
             axis=1,
@@ -1053,7 +1222,7 @@ class PaymentCritic(tf.keras.Model):
                 (known_payer >= 0)[..., None],
                 known_payer[..., None] == tf.range(4)[None, None],
                 (pao_roles[None, ..., 0] > 0)
-                | ~tf.gather(
+                | ~input_features.gather(
                     inputs["riichi_required"],
                     [
                         scoring.CELLS[cell][2]
@@ -1066,23 +1235,46 @@ class PaymentCritic(tf.keras.Model):
             -1e9,
         )
         result = {
-            "action_q": action_q,
+            **components,
             "pao_logits": pao_logits,
             "score_logits": score_logits,
             "score_probability": tf.nn.softmax(score_logits),
             "event_logits": event_logits,
-            "deposit_logits": self.deposit(
-                losses.head_dropout(
-                    deposit, training, None if seed is None else seed + [0, 3]
-                )
-            )[..., 0],
+            "deposit_logits": self.deposit(deposit)[..., 0],
         }
+
+        immediate_raw = tf.gather(self.immediate_score(cells), shares, axis=1)
+        # Reuse exact score/han/fu legality without sharing readouts.
+        result["immediate_score_logits"] = tf.where(
+            score_logits > -1e8, immediate_raw, -1e9
+        )
+        result["immediate_deposit_logits"] = self.immediate_deposit(deposit)[
+            ..., 0
+        ]
+        result["immediate_pao_logits"] = tf.where(
+            pao_logits > -1e8, self.immediate_pao(pao_hidden)[..., 0], -1e9
+        )
 
         return result
 
     def joint_distributions(self, inputs):
         factors = self.distributions(inputs)
-        result = {**factors, **joint_settlement.decode({**inputs, **factors})}
+        merged = {**inputs, **factors}
+        immediate = tf.ones(tf.shape(inputs["state"])[0], tf.bool)
+        surviving = joint_settlement.conditional_factors(merged, ~immediate)
+        ending = joint_settlement.conditional_factors(merged, immediate)
+        ending["fixed_event_probability"] = factors["boundary_probability"][
+            :, 1:
+        ]
+        survival_probability, _ = joint_settlement.probabilities(surviving)
+        immediate_probability, _ = joint_settlement.probabilities(ending)
+        decoded = {
+            **joint_settlement.settlement_states(inputs),
+            "joint_probability": immediate_probability
+            + factors["boundary_probability"][:, :1, None]
+            * survival_probability,
+        }
+        result = {**factors, **decoded}
         result["payment_probability"] = joint_settlement.marginals(result)
         return result
 
@@ -1094,26 +1286,16 @@ class PaymentCritic(tf.keras.Model):
             values = PaymentCritic.action_q(self, state)
         return values
 
-    def chunk_statistics(self, inputs, labels, weights=None, training=False):
+    def chunk_statistics(self, inputs, labels, weights=None, diagnostics=True):
         # Inline the differentiable body into the chunk compilation. Nested
         # compiled gradients can specialize on forward tensor values.
         if weights is None:
-            outputs = PaymentCritic.distributions(
-                self,
-                inputs,
-                training=training,
-                seed=labels["dropout_seed"][0] if training else None,
-            )
+            outputs = PaymentCritic.distributions(self, inputs)
         else:
             with tf.keras.StatelessScope(
                 state_mapping=zip(self.trainable_variables, weights)
             ):
-                outputs = PaymentCritic.distributions(
-                    self,
-                    inputs,
-                    training=training,
-                    seed=labels["dropout_seed"][0] if training else None,
-                )
+                outputs = PaymentCritic.distributions(self, inputs)
 
         def mean(values, mask):
             return losses.masked_totals(
@@ -1130,12 +1312,69 @@ class PaymentCritic(tf.keras.Model):
             if name.startswith("support_")
         }
         support["selected"] = tf.constant(joint_settlement.EVENT_CLAIMS)
+        supervised = {**inputs, **outputs}
+        event = labels["boundary_event"]
+        supervised = joint_settlement.conditional_factors(
+            supervised, event > 0, event=event
+        )
         metrics = joint_settlement.observed_terms(
-            labels, {**inputs, **outputs}, mean=mean, support=support
+            labels, supervised, mean=mean, support=support
         )
         metrics["q_mse"] = mean(
-            tf.square(outputs["action_q"] - labels["q_target"]),
+            (
+                tf.square(outputs["action_q"] - labels["q_target"])
+                if diagnostics
+                else tf.zeros_like(labels["q_target"])
+            ),
             labels["q_identified"],
+        )
+        metrics["conditional_payment_nll"] = metrics["payment_nll"]
+        chosen_value = tf.gather(
+            outputs["conditional_q"], event, axis=1, batch_dims=1
+        )
+        event_supported = tf.gather(
+            outputs["boundary_legal"], event, axis=1, batch_dims=1
+        )
+        metrics["boundary_nll"] = mean(
+            tf.nn.sparse_softmax_cross_entropy_with_logits(
+                labels=event, logits=outputs["boundary_logits"]
+            ),
+            event_supported,
+        )
+        metrics["conditional_q_mse"] = mean(
+            tf.square(chosen_value - labels["q_target"]),
+            labels["q_identified"],
+        )
+        if diagnostics:
+            metrics["survival_q_mse"] = mean(
+                tf.square(chosen_value - labels["q_target"]),
+                labels["q_identified"] & (event == 0),
+            )
+            metrics["immediate_q_mse"] = mean(
+                tf.square(chosen_value - labels["q_target"]),
+                labels["q_identified"] & (event > 0),
+            )
+            metrics["boundary_brier"] = mean(
+                tf.reduce_sum(
+                    tf.square(
+                        outputs["boundary_probability"]
+                        - tf.one_hot(event, len(joint_settlement.EVENTS) + 1)
+                    ),
+                    axis=-1,
+                ),
+                labels["q_identified"],
+            )
+        else:
+            for name in (
+                "survival_q_mse",
+                "immediate_q_mse",
+                "boundary_brier",
+            ):
+                metrics[name] = tf.zeros(2)
+        # Joint observed boundary and conditional settlement likelihood.
+        metrics["payment_nll"] = (
+            metrics["conditional_payment_nll"][0] + metrics["boundary_nll"][0],
+            metrics["conditional_payment_nll"][1],
         )
         metrics["q_target_coverage"] = mean(
             tf.cast(labels["q_identified"], tf.float32),
@@ -1144,25 +1383,51 @@ class PaymentCritic(tf.keras.Model):
         return tf.stack([metrics[name] for name in CRITIC_METRICS])
 
     def chunk_gradients(
-        self, inputs, labels, weights, upstream, gradients, training=False
+        self,
+        inputs,
+        labels,
+        weights,
+        upstream,
+        gradients,
+        gradient_metrics=None,
+        return_statistics=False,
+        diagnostics=True,
     ):
-        """Keep recomputation, differentiation and accumulation together."""
+        """Compile statistics, differentiation and accumulation together."""
         with tf.GradientTape() as tape:
             tape.watch([inputs["state"], *weights])
             statistics = PaymentCritic.chunk_statistics(
-                self, inputs, labels, weights, training=training
+                self, inputs, labels, weights, diagnostics=diagnostics
             )
+            differentiated = statistics
+            if gradient_metrics is not None:
+                indices = [
+                    CRITIC_METRICS.index(name) for name in gradient_metrics
+                ]
+                differentiated = tf.gather(statistics, indices)
+                upstream = tf.gather(upstream, indices)
         values = tape.gradient(
-            statistics,
+            differentiated,
             [inputs["state"], *weights],
             output_gradients=upstream,
         )
-        return (
+        result = (
             values[0],
             [total + value for total, value in zip(gradients, values[1:])],
         )
+        return (statistics, *result) if return_statistics else result
 
-    def supervised_statistics(self, inputs, labels, valid=None, training=False):
+    def supervised_statistics(
+        self,
+        inputs,
+        labels,
+        valid=None,
+        *,
+        gradient_metrics=None,
+        gradient_weights=None,
+        diagnostics=True,
+    ):
+        """Fixed-weight objectives can retain gradients instead of replaying."""
         labels = {
             **labels,
             "valid": (
@@ -1172,6 +1437,12 @@ class PaymentCritic(tf.keras.Model):
             ),
         }
 
+        if "boundary_event" not in labels:
+            raise ValueError("Split Q requires exact boundary_event labels")
+        tf.debugging.assert_greater_equal(labels["boundary_event"], 0)
+        tf.debugging.assert_less_equal(
+            labels["boundary_event"], len(joint_settlement.EVENTS)
+        )
         rows = tf.shape(inputs["state"])[0]
         indices = tf.range(
             (rows + STATISTICS_CHUNK - 1) // STATISTICS_CHUNK * STATISTICS_CHUNK
@@ -1190,43 +1461,83 @@ class PaymentCritic(tf.keras.Model):
         }
 
         labels = joint_settlement.prepare_supervision(inputs, labels)
-        if training:
-            # Capture once: custom-gradient recomputation replays these masks.
-            labels["dropout_seed"] = tf.random.uniform(
-                [tf.shape(inputs["state"])[0], 2],
-                maxval=2**30,
-                dtype=tf.int32,
-            )
 
-        # Retain only loss sufficient statistics. Recompute one chunk at a
-        # time in the backward pass instead of retaining every settlement.
+        # Keep settlement activations local to each chunk. Fixed-weight
+        # imitation retains gradients; generic callers recompute backward.
         # Explicit weight tensors preserve the local replica's dependency;
         # implicit custom-gradient variable capture can select replica zero.
         @tf.custom_gradient
         def summarize(state, *weights):
             statistics = tf.zeros((len(CRITIC_METRICS), 2))
+            saved_states = tf.TensorArray(tf.float32, size=0, dynamic_size=True)
+            saved_weights = [tf.zeros_like(value) for value in weights]
+            if gradient_weights is not None:
+                fixed_upstream = tf.constant(
+                    [
+                        [gradient_weights.get(name, 0.0), 0.0]
+                        for name in CRITIC_METRICS
+                    ],
+                    tf.float32,
+                )
             for begin in tf.range(0, tf.shape(state)[0], STATISTICS_CHUNK):
                 tf.autograph.experimental.set_loop_options(
                     parallel_iterations=1
                 )
-                statistics += self.chunk_statistics(
-                    {
-                        **{
-                            name: value[begin : begin + STATISTICS_CHUNK]
-                            for name, value in inputs.items()
-                        },
-                        "state": state[begin : begin + STATISTICS_CHUNK],
-                    },
-                    {
+                chunk_inputs = {
+                    **{
                         name: value[begin : begin + STATISTICS_CHUNK]
-                        for name, value in labels.items()
+                        for name, value in inputs.items()
                     },
-                    weights,
-                    training=training,
-                )
+                    "state": state[begin : begin + STATISTICS_CHUNK],
+                }
+                chunk_labels = {
+                    name: value[begin : begin + STATISTICS_CHUNK]
+                    for name, value in labels.items()
+                }
+                if gradient_weights is None:
+                    statistics += self.chunk_statistics(
+                        chunk_inputs,
+                        chunk_labels,
+                        weights,
+                        diagnostics=diagnostics,
+                    )
+                else:
+                    chunk, state_gradient, saved_weights = self.chunk_gradients(
+                        inputs=chunk_inputs,
+                        labels=chunk_labels,
+                        weights=weights,
+                        upstream=fixed_upstream,
+                        gradients=saved_weights,
+                        gradient_metrics=tuple(gradient_weights),
+                        return_statistics=True,
+                        diagnostics=diagnostics,
+                    )
+                    statistics += chunk
+                    saved_states = saved_states.write(
+                        begin // STATISTICS_CHUNK, state_gradient
+                    )
 
             @tf.function
             def backward(upstream):
+                if gradient_weights is not None:
+                    # Both supervised objectives cover every valid row. Their
+                    # global mean therefore contributes one common scale.
+                    first = CRITIC_METRICS.index(next(iter(gradient_weights)))
+                    scale = upstream[first, 0] / fixed_upstream[first, 0]
+                    tf.debugging.assert_near(
+                        upstream[:, 0],
+                        fixed_upstream[:, 0] * scale,
+                        rtol=1e-5,
+                        atol=1e-9,
+                        message=(
+                            "Cached critic gradient needs the fixed objective "
+                            "weights and a shared denominator"
+                        ),
+                    )
+                    return (
+                        saved_states.concat() * scale,
+                        *[value * scale for value in saved_weights],
+                    )
                 state_gradients = tf.TensorArray(
                     tf.float32, size=0, dynamic_size=True
                 )
@@ -1250,7 +1561,8 @@ class PaymentCritic(tf.keras.Model):
                         weights=weights,
                         upstream=upstream,
                         gradients=gradients,
-                        training=training,
+                        gradient_metrics=gradient_metrics,
+                        diagnostics=diagnostics,
                     )
                     state_gradients = state_gradients.write(
                         begin // STATISTICS_CHUNK, values[0]
@@ -1266,6 +1578,11 @@ class PaymentCritic(tf.keras.Model):
         statistics = summarize(
             inputs["state"],
             *[value.value.read_value() for value in self.trainable_variables],
+        )
+        tf.debugging.assert_equal(
+            statistics[CRITIC_METRICS.index("boundary_nll"), 1],
+            tf.reduce_sum(labels["valid"]),
+            message="Impossible observed immediate boundary",
         )
         # XLA ignores Assert ops: verify targets after compiled aggregation.
         # These denominators count supported and Q-identifiable valid rows.
@@ -1293,34 +1610,32 @@ CRITIC_METRICS = (
     "payment_nll",
     "q_mse",
     "q_target_coverage",
-    "nagashi_loss",
+    "conditional_payment_nll",
+    "boundary_nll",
+    "conditional_q_mse",
+    "survival_q_mse",
+    "immediate_q_mse",
+    "boundary_brier",
 )
 
 
 def metrics_from_statistics(statistics):
     """Reduce globally before deriving RMSE in the original J units."""
-    metrics = dict(
-        zip(CRITIC_METRICS, tf.unstack(losses.packed_means(statistics)))
-    )
+    return metrics_from_means(losses.packed_means(statistics))
+
+
+def metrics_from_means(means):
+    metrics = dict(zip(CRITIC_METRICS, tf.unstack(means)))
     return {
         **metrics,
         "q_rmse": tf.sqrt(metrics["q_mse"]),
     }
 
 
-def settlement_objective(metrics):
-    """Calibrated likelihood and value fit with direct nagashi supervision."""
-    return (
-        0.5 * metrics["payment_nll"]
-        + 0.5 * Q_MSE_TO_NLL * metrics["q_mse"]
-        + metrics["nagashi_loss"]
-    )
-
-
 def chosen_actions(features, labels):
     return tf.where(
         features["decision_phase"] == 4,
-        260,
+        tf.where(labels["win_decision_logits"] == 1, 260, 111),
         tf.where(
             labels["discard_policy_logits"] >= 0,
             tf.cast(labels["discard_policy_logits"], tf.int32),
@@ -1344,7 +1659,7 @@ def chosen_actions(features, labels):
 
 def head_local_values(features, selected, values):
     """Map scored global candidates to legal head-local Q, masking others."""
-    phase = tf.gather(features["decision_phase"], selected[:, 0])
+    phase = input_features.gather(features["decision_phase"], selected[:, 0])
     local = tf.where(
         phase == 0,
         selected[:, 1],
@@ -1362,6 +1677,9 @@ def head_local_values(features, selected, values):
             ),
         ),
     )
+    local = tf.where(
+        phase == 4, tf.cast(selected[:, 1] == 260, tf.int32), local
+    )
     return tf.tensor_scatter_nd_update(
         tf.fill(
             [tf.shape(features["decision_phase"])[0], 150],
@@ -1373,7 +1691,7 @@ def head_local_values(features, selected, values):
 
 
 def active_candidates(features, selected):
-    phase = tf.gather(features["decision_phase"], selected[:, 0])
+    phase = input_features.gather(features["decision_phase"], selected[:, 0])
     action = selected[:, 1]
     return (
         ((phase == 0) & (action < 37))
@@ -1386,14 +1704,16 @@ def active_candidates(features, selected):
                     action
                     == 261
                     + tf.cast(
-                        tf.gather(features["trigger_tile_id"], selected[:, 0]),
+                        input_features.gather(
+                            features["trigger_tile_id"], selected[:, 0]
+                        ),
                         tf.int32,
                     )
                 )
             )
         )
         | ((phase == 2) & (action >= 260))
-        | ((phase == 4) & (action == 260))
+        | ((phase == 4) & ((action == 111) | (action == 260)))
     )
 
 
@@ -1428,10 +1748,12 @@ def candidate_probabilities(features, outputs):
         ),
         probability["response_policy_logits"][:, 149],
     )
-    # Win/pass exposes a current-hand forecast, not a fabricated
-    # action-conditioned forecast.
+    # WIN pass and accept use the existing tileless slots 111 and 260.
     return tf.where(
         (features["decision_phase"] == 4)[:, None],
-        tf.one_hot(260, 295),
+        tf.nn.softmax(outputs["win_decision_logits"])[:, :1]
+        * tf.one_hot(111, 295)
+        + tf.nn.softmax(outputs["win_decision_logits"])[:, 1:]
+        * tf.one_hot(260, 295),
         probability,
     )

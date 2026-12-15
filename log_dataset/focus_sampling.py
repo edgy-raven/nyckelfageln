@@ -52,6 +52,57 @@ def any_visible_threat(features):
     return any(visible_threat(features, seat) for seat in range(1, 4))
 
 
+def any_visible_threat_batch(f):
+    """Apply the scalar public threat rule to all rows and opponents at once."""
+    kind = f["meld_type"][:, 1:]
+    opened = (kind > 0) & (kind != 4)
+    count = opened.sum(axis=-1)
+    early = (
+        (f["riichi_state"][:, 1:] > 0)
+        | (count >= 3)
+        | ((count >= 2) & (f["opponent_discard_count"][:, 1:] >= 9))
+    )
+    tiles = f["meld_tiles"][:, 1:]
+    valid = tiles < 37
+    base = shanten.BASE_IDS[numpy.minimum(tiles, 36)]
+    first = numpy.take_along_axis(
+        base, valid.argmax(axis=-1)[..., None], axis=-1
+    )[..., 0]
+    active = kind != 0
+    han = (
+        (first >= 31).astype(numpy.int32)
+        + (first == 27 + f["seat_wind"][:, 1:, None])
+        + (first == 27 + f["prevailing_wind"][:, None, None])
+    )
+    dora = f["dora_multiplicity"][
+        numpy.arange(len(kind))[:, None, None, None], base
+    ]
+    han += (dora * valid).sum(axis=-1)
+    han += ((tiles >= 34) & valid).sum(axis=-1)
+    han = (han * active).sum(axis=-1)
+    suits = numpy.zeros((*kind.shape[:2], 3), bool)
+    middle = numpy.zeros_like(suits)
+    for suit in range(3):
+        suits[..., suit] = (
+            (base < 27) & valid & (base // 9 == suit) & opened[..., None]
+        ).any(axis=(-1, -2))
+        for segment in ("pre", "post"):
+            river = f[f"river_{segment}_tile_id"]
+            middle[..., suit] |= (
+                (f[f"river_{segment}_valid"] > 0)
+                & (river < 27)
+                & (river % 9 >= 2)
+                & (river % 9 <= 6)
+                & (river // 9 == suit)
+            ).any(axis=-1)
+    han += 2 * (
+        (count >= 2)
+        & (suits.sum(axis=-1) == 1)
+        & ((suits | middle).sum(axis=-1) == 3)
+    )
+    return (early | (han >= 3)).any(axis=-1)
+
+
 def visible_threat_tensor(features):
     """Return one public threat flag per board, using only inference fields."""
     import tensorflow as tf
@@ -111,22 +162,6 @@ def visible_threat_tensor(features):
         & tf.reduce_all(suits | middle, axis=-1)
     )
     return tf.reduce_any(early | (han + 2 * tf.cast(flush, tf.int32) >= 3), -1)
-
-
-def shanten_code(features):
-    """Smallest family code; one means tenpai and two means one-shanten."""
-    return min(
-        int(features[name])
-        for name in (
-            "normal_self_shanten",
-            "chiitoitsu_self_shanten",
-            "kokushi_self_shanten",
-        )
-    )
-
-
-def late_near_tenpai(features):
-    return features["live_wall_count"] <= 16 and shanten_code(features) <= 2
 
 
 def improving_call_choices(features):
