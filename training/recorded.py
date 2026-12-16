@@ -1,4 +1,4 @@
-"""Q-only, unweighted imitation and weighted imitation on recorded games."""
+"""Q warm-up, unweighted imitation and weighted imitation on recorded games."""
 
 import argparse
 import contextlib

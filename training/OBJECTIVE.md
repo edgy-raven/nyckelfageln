@@ -1,22 +1,32 @@
 # Training objective
 
-The only schedule is Q → unweighted imitation → weighted imitation → self-play.
-Utility is expected ST3 / 100 + 0.5 * (P(first) - P(fourth)).
+The schedule is Q warm-up → unweighted imitation → weighted imitation →
+self-play. Call the utility **J**:
+
+```
+J = expected ST3 / 100 + 0.5 * (P(first) - P(fourth))
+```
 `model/joint_settlement.py` derives it from the observed hand settlement:
 terminal match states use exact ST3 and placement; nonterminal states use a
 fixed Gumbel continuation forecast from scores, remaining hands and dealer
-opportunities. Complete-game collection still trains this post-hand surrogate,
-not sampled final-match returns.
+opportunities. This defines J for training; ST3 and placement remain useful
+match-evaluation components. Q estimates expected J conditional on an action.
 No external policy supplies labels, opponents, KL anchors or acceptance gates.
 
-## Observed outcome fitting
+## Q warm-up and observed outcome fitting
+
+Q initialization is a warm-up before imitation. It fits Q, settlement and
+beliefs without action cross-entropy. These estimates continue training
+through both imitation stages and self-play; initialization does not require
+a fully converged critic. Its exposure budget is `--q-passes`, distinct from
+the optimizer learning-rate warmup controlled by `--warmup-steps`.
 
 The immediate boundary has 61 classes: survival plus 60 joint ending events.
 The settlement model predicts immediate and survival-conditional outcomes.
 Q is the probability-weighted mixture of their conditional value readouts.
 Observed `boundary_event` chooses the supervised conditional Q branch; the
-regression target is this observed-settlement continuation utility. Conditional Q regression does
-not train the gate. Settlement likelihood supervises the gate and settlement.
+regression target is J derived from the observed settlement. Conditional Q
+regression does not train the gate. Settlement likelihood supervises the gate and settlement.
 
 The fixed loss is:
 

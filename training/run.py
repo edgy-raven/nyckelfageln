@@ -1,4 +1,4 @@
-"""The supported Q → unweighted → weighted → self-play training schedule."""
+"""Q warm-up → unweighted → weighted → self-play training schedule."""
 
 import argparse
 import json
@@ -62,8 +62,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("data", "initial", "output"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument(
+        "--q-passes",
+        type=int,
+        required=True,
+        help="Recorded exposure passes for Q initialization warm-up",
+    )
     for name in (
-        "q-passes",
         "self-play-rounds",
         "self-play-games-per-round",
         "batch-size",

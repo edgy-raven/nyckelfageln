@@ -939,7 +939,7 @@ def continuation_forecast(
 
 
 def policy_objective(st3, probability):
-    """Double relative ST3 influence while retaining its original scale."""
+    """Utility J: normalized expected ST3 plus first-versus-fourth placement."""
     return st3 / outcomes.OBJECTIVE_ST3_SCALE + 0.5 * (
         probability[..., 0] - probability[..., 3]
     )

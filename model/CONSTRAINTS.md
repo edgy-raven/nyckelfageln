@@ -103,10 +103,10 @@ fail validation. Unplayed alternatives acquire labels only from their own
 simulated continuation. Exact archive sidecars preserve the original record
 order and validate the source identity before joining labels.
 
-Warm starts transfer compatible arrays and explicitly initialize the wider
-conditional readouts and shared gate. A scalar whole-hand Q checkpoint is not
-an already-trained conditional model. The new full Q prefix starts with fresh
-optimizer, cursor, seed and zero exposure/step counters.
+Warm starts load compatible weights; incompatible architectures require an
+explicit checkpoint migration. Q initialization is a warm-up of the learned
+J estimates, settlement and beliefs. It starts with fresh optimizer, cursor,
+seed and zero exposure/step counters; Q continues fitting in later stages.
 
 The MMD mirror snapshots the complete network before critic fitting, including
 the boundary and surviving settlement-event probabilities read by its actor. It remains fixed through

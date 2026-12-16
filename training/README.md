@@ -1,7 +1,7 @@
 # Training
 
-The supported schedule is **Q → unweighted imitation → weighted imitation →
-self-play**. All stages use the current network. Training and evaluation need
+The supported schedule is **Q warm-up → unweighted imitation → weighted imitation
+→ self-play**. All stages use the current network. Training and evaluation need
 no external policy, teacher, opponent bundle or reference-policy logits.
 
 ## Run the schedule
@@ -16,11 +16,13 @@ python -m training.run \
   --batch-size BATCH --seed SEED
 ```
 
-Specify the Q and self-play budgets explicitly. The two imitation stages each
+Specify the Q warm-up and self-play budgets explicitly. The two imitation stages each
 run ten complete corpus-exposure passes. Every stage takes the preceding
 stage's final checkpoint, creates fresh AdamW state and uses a distinct shuffle
 seed range. Natural/focused stream seeds do not overlap across stages;
-`plan.json` records every pass seed. Counters start at zero. The learning rate warms to 1e-5 over 256 updates.
+`plan.json` records every pass seed. Counters start at zero. The learning
+rate warms to 1e-5 over 256 updates; this optimizer warmup is separate from
+the initial Q stage.
 Use a new output directory for each run; an interrupted stage never advances
 the schedule. No automatic strength verdict follows training completion.
 
@@ -29,6 +31,10 @@ initialization checkpoints remain lineage; initialization from another policy
 is not a stage in this schedule. Incompatible weights fail to load.
 
 ## Recorded stages
+
+The initial Q stage warms up the learned estimates of utility **J**, together
+with settlement and belief predictions. It prepares the predictions for subsequent learning. Q keeps learning during imitation and
+self-play. See the [definition of J](OBJECTIVE.md).
 
 `python -m training.recorded --help` exposes Q, unweighted and weighted stages
 for separately supervised workers. All three fit observed-action conditional
