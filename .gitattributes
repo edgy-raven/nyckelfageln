@@ -1,0 +1,2 @@
+log_dataset/native_collection/riichienv.patch -whitespace
+log_dataset/nyanten/vendor/** linguist-vendored
