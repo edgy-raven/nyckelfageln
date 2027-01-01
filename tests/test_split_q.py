@@ -290,3 +290,88 @@ def test_actor_reads_both_detached_beliefs_without_conditional_values():
     gradient = tape.gradient(logit, projection)
     assert numpy.isfinite(gradient).all()
     assert float(tf.linalg.norm(gradient)) > 0
+
+
+def test_private_actor_updates_preserve_prediction_inputs():
+    from training import imitation
+
+    features = self_play.initial_features(26125610)
+    model = network.JointPolicyPayment()
+    actor = model.actor
+    before = actor(features, training=False)
+    private = imitation.private_actor_variables(actor)
+    assert len(private) == len({id(w) for w in private})
+    for name in (
+        "policy_evidence",
+        "public_threat_context",
+        "actor_refinement",
+        "actor_refinement_1",
+        "win_accept_logit",
+    ):
+        for w in actor.policy.get_layer(name).trainable_variables:
+            assert any(v is w for v in private)
+    for weight in private:
+        weight.assign_add(tf.ones_like(weight) * 0.001)
+    after = actor(features, training=False)
+    assert not numpy.array_equal(
+        before["policy_context"], after["policy_context"]
+    )
+    for key in (
+        "actor_board",
+        "decision_board",
+        "candidate_context",
+        "belief_context",
+        "conditional_q",
+        "boundary_probability",
+        "survival_event_probability",
+        "candidate_ron_logits",
+        "route_affinity_logits",
+        "reach_logits",
+    ):
+        numpy.testing.assert_array_equal(before[key], after[key], err_msg=key)
+
+
+def test_current_belief_adjustment_is_private_to_actor():
+    features = self_play.initial_features(37714)
+    net = network.JointPolicyPayment()
+    actor = net.actor
+    before = actor(features, training=False)
+    frozen = net.candidate_context(features, before)
+    base = actor(features, training=False, score_policy=False)
+    for name in (
+        "opponent_shanten_logits",
+        "opponent_ukeire_by_shanten_logits",
+        "opponent_concealed_counts",
+        "ron_eligibility_logits",
+        "route_affinity_logits",
+        "candidate_ron_logits",
+    ):
+        numpy.testing.assert_allclose(before[name], base[name], atol=1e-5)
+    for weight in actor.current.trainable_variables:
+        weight.assign(
+            tf.random.stateless_normal(weight.shape, [17, 31], stddev=0.01)
+        )
+    after = actor(features, training=False)
+    for name in (
+        "opponent_shanten_logits",
+        "opponent_ukeire_by_shanten_logits",
+        "opponent_concealed_counts",
+        "ron_eligibility_logits",
+        "policy_context",
+    ):
+        assert not numpy.array_equal(before[name], after[name]), name
+    for name in (
+        "route_affinity_logits",
+        "conditional_q",
+        "boundary_probability",
+        "survival_event_probability",
+        "round_completion_yaku_logits",
+        "round_completion_score_logits",
+        "reach_logits",
+    ):
+        numpy.testing.assert_array_equal(
+            before[name], after[name], err_msg=name
+        )
+    numpy.testing.assert_array_equal(
+        net.candidate_context(features, after), frozen
+    )

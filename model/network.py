@@ -468,6 +468,9 @@ class JointPolicyPayment(tf.keras.Model):
             self.policy_values.python_function, reduce_retracing=True
         )
         self.actor.policy_values = self.policy_values
+        self.critic.candidate_chunk = tf.function(
+            self.critic.candidate_chunk, jit_compile=True
+        )
         self.critic.supervised_statistics = tf.function(
             self.critic.supervised_statistics
         )
@@ -551,7 +554,7 @@ class JointPolicyPayment(tf.keras.Model):
                         "candidate_completion",
                         "engineered_context",
                         "decision_board",
-                        "candidate_ron_logits",
+                        "critic_ron",
                     )
                     else value
                 )
@@ -584,7 +587,7 @@ class JointPolicyPayment(tf.keras.Model):
         return tf.concat(
             [
                 state,
-                tf.stop_gradient(tf.sigmoid(encoded["candidate_ron_logits"])),
+                tf.stop_gradient(tf.sigmoid(encoded["critic_ron"])),
                 tf.cast(
                     boundary.legal(features, encoded["selected"]), tf.float32
                 ),

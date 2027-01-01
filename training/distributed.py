@@ -68,30 +68,59 @@ class LearnerGroup:
     def barrier(self):
         self.sum_counts(tf.zeros(2, tf.int32)).numpy()
 
-    def bind_imitation(self, learner, batch_size, diagnostics_interval=32):
-        self.packing = learner.feature_packing
+    def configure(self, packing, batch_size):
+        self.local_batch = (batch_size + self.replicas - 1) // self.replicas
+        self.packing = packing
         self._pack = tf.function(
             lambda features: call_states.pack(features, self.packing),
             input_signature=[call_states.input_specs(prepared=True)],
         )
 
-        sizes = partitioning.configured_sizes(batch_size, self.replicas)
-        learner.gather_size = max(sizes) if sizes else None
-        operation = learner.update.python_function
+    def bind(self, learner, critic_learner, batch_size):
+        self.configure(critic_learner.feature_packing, batch_size)
         self._updates = {
-            "imitation": self._make_update(operation),
-            "match": self._make_update(operation),
-            "imitation-fast": self._make_update(
-                functools.partial(operation, diagnostics=False)
+            "critic": self._make_update(
+                critic_learner.critic_update.python_function, actor=False
+            ),
+            "actor": self._make_update(
+                learner.update.python_function, actor=True
             ),
         }
+
+    def bind_imitation(self, learner, batch_size, diagnostics_interval=1):
+        self.configure(learner.feature_packing, batch_size)
+        sizes = partitioning.configured_sizes(batch_size, self.replicas)
+        learner.gather_size = max(sizes) if sizes else None
+        self._updates = {
+            "imitation": self._make_update(
+                learner.update.python_function, actor=True
+            )
+        }
+
+        if hasattr(learner, "match_optimizer"):
+            self._updates["match"] = self._make_update(
+                learner.update.python_function, actor=True
+            )
         self.diagnostics_interval = diagnostics_interval
         self.diagnostic_steps = 0
+        if diagnostics_interval > 1:
+            self._updates["imitation-fast"] = self._make_update(
+                functools.partial(
+                    learner.update.python_function, diagnostics=False
+                ),
+                actor=True,
+            )
 
-    def _make_update(self, operation):
+    def _make_update(self, operation, actor):
         def step(batch, valid):
-            features = call_states.unpack(batch["features"], self.packing)
-            return operation({**batch, "features": features}, valid)
+            if actor:
+                batch = {
+                    **batch,
+                    "features": call_states.unpack(
+                        batch["features"], self.packing
+                    ),
+                }
+            return operation(batch, valid)
 
         @tf.function(reduce_retracing=True)
         def update(batch, valid):

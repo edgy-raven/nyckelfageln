@@ -240,7 +240,7 @@ def test_tenpai_preserves_posterior_and_calibrates_only_waits():
     distances = tf.Variable(tf.random.stateless_normal((1, 3, 4), [1, 3]))
     waits = tf.random.stateless_normal((1, 3, 4, 34), [7, 3]) - 3
     with tf.GradientTape() as tape:
-        logits, conditional, counts = layer(
+        logits, conditional, counts, _ = layer(
             distances, waits, tiles, residual(hidden)
         )
         ready = -tf.reduce_sum(tf.nn.log_softmax(logits)[..., 0])
@@ -252,7 +252,7 @@ def test_tenpai_preserves_posterior_and_calibrates_only_waits():
     numpy.testing.assert_array_equal(conditional[..., 1:, :], waits[..., 1:, :])
     layer.kernel.assign(tf.random.stateless_normal(layer.kernel.shape, [3, 5]))
     with tf.GradientTape() as tape:
-        _, conditional, counts = layer(
+        _, conditional, counts, _ = layer(
             distances, waits, tiles, residual(hidden)
         )
         p = tf.sigmoid(conditional[..., 0, :])
@@ -261,7 +261,7 @@ def test_tenpai_preserves_posterior_and_calibrates_only_waits():
     assert numpy.isfinite(g).all()
     assert 0 < float(tf.linalg.norm(update)) < numpy.inf
     residual.output_kernel.assign_sub(0.001 * update)
-    _, changed, fixed = layer(distances, waits, tiles, residual(hidden))
+    _, changed, fixed, _ = layer(distances, waits, tiles, residual(hidden))
     numpy.testing.assert_array_equal(counts, fixed)
     numpy.testing.assert_array_equal(changed[..., 1:, :], waits[..., 1:, :])
     assert not numpy.allclose(changed[..., 0, :], conditional[..., 0, :])

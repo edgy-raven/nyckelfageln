@@ -24,7 +24,8 @@ for device in devices:
         [tf.config.LogicalDeviceConfiguration(memory_limit=int(sys.argv[2]))],
     )
 signatures = tf.saved_model.load(sys.argv[1]).signatures
-predict = signatures["policy"]
+q_greedy = sys.argv[3:] == ["--q-greedy"]
+predict = signatures["q_policy" if q_greedy else "policy"]
 
 
 def infer(values):
@@ -49,7 +50,7 @@ def infer(values):
 
 
 sample = None
-if len(sys.argv) > 3:
+if len(sys.argv) > 3 and not q_greedy:
     import runpy
     sample = runpy.run_path(sys.argv[3])["choose"]
 contexts = {}
@@ -138,6 +139,10 @@ for line in sys.stdin:
                 )
                 if record is not None:
                     records[index].append(record)
+            elif q_greedy:
+                selected, metadata = actions.select_policy_action(
+                    value, output, row, q_greedy=True
+                )
             else:
                 selected, metadata = actions.select_policy_action(
                     value, output, row
@@ -198,15 +203,24 @@ def source_directory(model_path):
 
 class FrozenPolicy:
     def __init__(
-        self, model_path, device="-1", memory_mb=2048, *, stochastic=False
+        self,
+        model_path,
+        device="-1",
+        memory_mb=2048,
+        *,
+        stochastic=False,
+        q_greedy=False,
     ):
         self.model_path = pathlib.Path(model_path).resolve()
         self.source = source_directory(self.model_path)
+        if q_greedy and stochastic:
+            raise ValueError("Q greedy requires deterministic play")
         self.stochastic = stochastic
         # Current exports share the batch interface. Older greedy exports
         # have their own worker and expect complete event histories.
         self.incremental = (
             stochastic
+            or q_greedy
             or (self.source.parent / "log_dataset/call_states.py").is_file()
         )
         worker = (
@@ -225,7 +239,7 @@ class FrozenPolicy:
                 *(
                     [str(pathlib.Path(__file__).with_name("sampling.py"))]
                     if stochastic
-                    else []
+                    else ["--q-greedy"] if q_greedy else []
                 ),
             ],
             cwd=self.source,

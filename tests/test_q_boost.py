@@ -35,7 +35,8 @@ def test_duplicate_and_incomplete_scans_fail():
         c.finish()
 
 
-def test_human_update_scores_only_the_sampled_batch():
+@pytest.mark.parametrize("weighted", [False, True])
+def test_human_update_scores_only_the_sampled_batch(weighted):
     batch = dict(
         features={},
         head=[0, 0],
@@ -49,10 +50,12 @@ def test_human_update_scores_only_the_sampled_batch():
     def predict(features, head, legal, chosen):
         return numpy.array([[0.4, 1], [0.5, 1]])
 
-    update = recorded.human_update(batch, predict)
+    update = recorded.human_update(batch, predict if weighted else None)
     assert "metadata" not in update and "focus_assignment" not in update
     numpy.testing.assert_array_equal(update["q_adjustment"], [0, 0])
-    numpy.testing.assert_allclose(update["frozen"], [[0.4, 1], [0.5, 1]])
+    assert ("frozen" in update) == weighted
+    if weighted:
+        numpy.testing.assert_allclose(update["frozen"], [[0.4, 1], [0.5, 1]])
 
 
 def test_only_survival_loss_changes_and_observed_metrics_stay_fixed():
@@ -101,7 +104,7 @@ def test_scan_reconciles_censored_rows_before_join(
 
     group = distributed.LearnerGroup()
     monkeypatch.setattr(
-        recorded_sampling, "layout", lambda *args, quarter: ([[0]], [2], 2, [7])
+        recorded_sampling, "layout", lambda *args, stripe: ([[0]], [2], 2, [7])
     )
 
     def stream(**kwargs):
@@ -200,13 +203,13 @@ def test_weighted_trace_blocks_keep_entire_seat_hands(monkeypatch):
     numpy.testing.assert_array_equal(weights, values[:, 1:])
 
 
-def test_sparse_action_cache_preserves_identity_across_batches():
+def test_gap_cache_preserves_identity_across_batches():
     table = q_boost.Corrections(3, weighted=True)
-    rows = numpy.zeros((3, 298), numpy.float32)
+    rows = numpy.zeros((3, 3), numpy.float32)
     rows[:, 2] = 1
-    rows[0, 297] = -0.125
-    rows[1, 3] = 0.5
-    rows[2, 114] = 0.25
+    rows[0, 1] = -0.125
+    rows[1, 1] = 0.5
+    rows[2, 1] = 0.25
 
     def metadata(ids):
         n = len(ids)
@@ -223,3 +226,19 @@ def test_sparse_action_cache_preserves_identity_across_batches():
     _, frozen = table.lookup(metadata([1, 2, 1, 0]), 3)
     numpy.testing.assert_array_equal(frozen[:3], rows[[2, 0, 2], 1:])
     assert not frozen[3].any()
+
+
+def test_candidate_regression_centers_legal_scores_and_detaches_teacher():
+    import tensorflow as tf
+
+    from training import imitation
+
+    legal = tf.constant([[True, True, False], [False] * 3, [True] * 3])
+    current = tf.Variable([[3.0, 5.0, 12.0], [1.0] * 3, [3.0, 4.0, 5.0]])
+    teacher = tf.Variable([[1.0, 1.0, -9.0], [0.0] * 3, [1.0, 2.0, 3.0]])
+    with tf.GradientTape() as tape:
+        errors = imitation.candidate_regression(current, teacher, legal)
+    gradient, frozen = tape.gradient(errors, [current, teacher])
+    numpy.testing.assert_allclose(errors, [1, 0, 0])
+    numpy.testing.assert_allclose(gradient, [[-1, 1, 0], [0] * 3, [0] * 3])
+    assert frozen is None

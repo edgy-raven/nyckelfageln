@@ -46,7 +46,7 @@ def input_batches(
     seed,
     exposure_budget=None,
     shard_limit=None,
-    quarter=None,
+    stripe=None,
 ):
     """Equal natural and public-category focused exposures per learner."""
     return recorded_sampling.batches(
@@ -57,7 +57,7 @@ def input_batches(
         decode=decode_records,
         exposure_budget=exposure_budget,
         shard_limit=shard_limit,
-        quarter=quarter,
+        stripe=stripe,
     )
 
 

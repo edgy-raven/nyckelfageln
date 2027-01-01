@@ -1,8 +1,12 @@
-"""Optimizer and detached action values for weighted imitation."""
+"""Shared optimizer, detached action values and observed-payment fitting."""
 
 import os
 
 import tensorflow as tf
+
+from log_dataset import call_states, training_data
+from model import joint_settlement
+from training import auxiliary
 
 
 class AdamW(tf.keras.optimizers.AdamW):
@@ -86,3 +90,96 @@ def actor_action_values(features, outputs, selected):
         tf.boolean_mask(tf.stop_gradient(values), selected),
         [tf.shape(features["decision_phase"])[0], 295],
     )
+
+
+def action_values(
+    *, network, features, selected, state, chunk_size=256, differentiable=False
+):
+    """Score fixed-size Q chunks; callers choose whether gradients flow."""
+    weights = [
+        value.value.read_value() for value in network.critic.trainable_variables
+    ]
+    if not differentiable:
+        state = tf.stop_gradient(state)
+        weights = [tf.stop_gradient(value) for value in weights]
+    chunk_count = (tf.shape(selected)[0] + chunk_size - 1) // chunk_size
+    values = tf.TensorArray(
+        tf.float32, size=chunk_count, element_shape=[chunk_size]
+    )
+    for chunk in tf.range(chunk_count):
+        indices = tf.minimum(
+            chunk * chunk_size + tf.range(chunk_size),
+            tf.shape(selected)[0] - 1,
+        )
+        values = values.write(
+            chunk,
+            network.critic.candidate_chunk(
+                state=tf.gather(state, indices),
+                weights=weights,
+            ),
+        )
+    return tf.scatter_nd(
+        selected,
+        tf.reshape(values.stack(), [-1])[: tf.shape(selected)[0]],
+        [tf.shape(features["decision_phase"])[0], 295],
+    )
+
+
+class CriticTrainer:
+    """Observed payments and supervised beliefs."""
+
+    def __init__(self, network, features, learning_rate):
+        self.network = network
+        self.feature_packing = training_data.PackedBatch(
+            call_states.base(features)
+        )
+        self.optimizer = AdamW(
+            learning_rate=learning_rate, weight_decay=1e-4, clipnorm=1.0
+        )
+        self.optimizer.build(network.trainable_variables)
+
+    @tf.function(reduce_retracing=True)
+    def critic_update(self, batch, valid):
+        features = call_states.unpack(batch["features"], self.feature_packing)
+        with tf.GradientTape() as tape:
+            encoded = self.network.encoder(
+                features, training=False, score_policy=False
+            )
+            observed = self.network.chosen_inputs(
+                features, encoded, batch["chosen"]
+            )
+            statistics = self.network.critic.supervised_statistics(
+                observed,
+                joint_settlement.payment_labels(
+                    points=batch["payment_points"],
+                    public=observed,
+                    ending_kind=batch["ending_kind"],
+                    ending_source=batch["ending_source"],
+                    ending_tenpai=batch["ending_tenpai"],
+                    boundary_event=batch["boundary_event"],
+                ),
+                valid=valid,
+                gradient_weights=auxiliary.CRITIC_WEIGHTS,
+            )
+            metrics, supervised = auxiliary.reduce_terms(
+                chosen=batch["chosen"],
+                features=features,
+                labels=batch["labels"],
+                outputs=self.network.supervised_heads(
+                    features, encoded, training=True
+                ),
+                valid=valid,
+                terms={},
+                critic_statistics=statistics,
+            )
+            groups = auxiliary.objective_terms(metrics, supervised)
+            loss = groups["supervised_loss"]
+        return {
+            **metrics,
+            **supervised,
+            **apply_gradients(
+                self.optimizer, tape, loss, self.network.trainable_variables
+            ),
+            **groups,
+            "loss": loss,
+        }

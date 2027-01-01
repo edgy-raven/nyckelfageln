@@ -126,8 +126,22 @@ def match_replay(path):
 
 def indexed_games(directory, manifest):
     """Read the complete evaluated seed/seat grid used for training."""
+    count = manifest["games"]
+    if "stopping" in manifest:
+        summary = json.loads((directory / "summary.json").read_text())
+        if summary.get("stopped_early"):
+            count = summary["compared_games"]
+            rule = manifest["stopping"]
+            if (
+                count not in rule["looks"][:-1]
+                or summary["seed_groups"] * 4 != count
+                or not excludes(
+                    summary["paired_bounds"]["rank_points"], rule["threshold"]
+                )
+            ):
+                raise ValueError("Invalid early stop")
     requested = scheduled_games(
-        manifest["seed"], manifest["games"], manifest.get("training_seed")
+        manifest["seed"], count, manifest.get("training_seed")
     )
     with (directory / "games.jsonl").open() as stream:
         games = [json.loads(line) for line in stream]
@@ -175,7 +189,12 @@ def completed_games(root, requested):
     return results
 
 
-def summarize(results, bootstrap_seed=0):
+def excludes(bounds, threshold):
+    lo, hi = bounds
+    return round(hi, 9) < threshold or round(lo, 9) > threshold
+
+
+def summarize(results, bootstrap_seed=0, *, stopping=None):
     rotations = {}
     for row in results:
         seed, seat = match_key(row)
@@ -282,6 +301,21 @@ def summarize(results, bootstrap_seed=0):
             - behavior_rates(counts["old"][selected].sum(1))
         )
     draws = numpy.concatenate(draws)
+    if stopping and len(complete) in stopping["looks"]:
+        # Bonferroni allocation across planned looks. Resample complete
+        # walls, preserving all four rotations and the two sides together.
+        tail = 0.025 / len(stopping["looks"])
+        st3 = difference[:, metrics.index("rank_points")]
+        rng = numpy.random.default_rng(bootstrap_seed)
+        st3_draws = numpy.concatenate(
+            [rng.choice(st3, (100, len(st3))).mean(axis=1) for _ in range(100)]
+        )
+        bounds = numpy.quantile(st3_draws, [tail, 1 - tail]).tolist()
+        summary["paired_bounds"]["rank_points"] = bounds
+        summary["stopping"] = stopping
+        summary["stopped_early"] = len(complete) < stopping["looks"][
+            -1
+        ] and excludes(bounds, stopping["threshold"])
     summary["behavior_counts"] = {
         model: dict(zip(BEHAVIOR_COUNTS, values.sum(0).tolist()))
         for model, values in counts.items()
@@ -307,7 +341,7 @@ def summarize(results, bootstrap_seed=0):
     return summary
 
 
-def start_worker(root, devices, stochastic):
+def start_worker(root, devices, stochastic, q_greedy=False):
     from training import frozen_policy
 
     device = devices.get()
@@ -317,6 +351,7 @@ def start_worker(root, devices, stochastic):
             device=device,
             memory_mb=1536,
             stochastic=stochastic,
+            q_greedy=q_greedy and name == "new",
         )
         atexit.register(WORKER_POLICIES[name].close)
 
@@ -401,16 +436,17 @@ def play_games(tasks):
 
 
 def publish_summary(root, results, bootstrap_seed):
-    comparison = summarize(results, bootstrap_seed)
+    manifest = match_manifest(root)
+    comparison = summarize(
+        results, bootstrap_seed, stopping=manifest.get("stopping")
+    )
     if comparison is not None:
         summary = root / "summary.json.partial"
         summary.write_text(json.dumps(comparison, indent=2))
         summary.replace(root / "summary.json")
     values = {
         "progress/completed_games": len(results),
-        "progress/percent": 100
-        * len(results)
-        / json.loads((root / "evaluation.json").read_text())["games"],
+        "progress/percent": 100 * len(results) / manifest["games"],
     }
     if comparison is not None:
         for side, metrics in comparison["models"].items():
@@ -545,6 +581,8 @@ def run(args):
             for name, model_path in (("new", args.new), ("old", args.old))
         },
     }
+    if args.q_greedy:
+        manifest["q_greedy"] = True
     if args.stochastic:
         manifest["temperature"] = sampling.TEMPERATURE
     manifest_path = root / "evaluation.json"
@@ -589,7 +627,7 @@ def run(args):
         max_workers=args.workers,
         mp_context=context,
         initializer=start_worker,
-        initargs=(root, devices, args.stochastic),
+        initargs=(root, devices, args.stochastic, args.q_greedy),
     ) as executor:
         batches = iter(batches)
         pending = {
@@ -622,7 +660,9 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stochastic", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stochastic", action="store_true")
+    mode.add_argument("--q-greedy", action="store_true")
     parser.add_argument("--new", required=True)
     parser.add_argument("--old", required=True)
     parser.add_argument("--output", required=True)

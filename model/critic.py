@@ -1334,6 +1334,14 @@ class PaymentCritic(tf.keras.Model):
         result["payment_probability"] = joint_settlement.marginals(result)
         return result
 
+    def candidate_chunk(self, state, weights):
+        """Direct Q from explicit weights, without settlement expansion."""
+        with tf.keras.StatelessScope(
+            state_mapping=zip(self.trainable_variables, weights)
+        ):
+            values = PaymentCritic.action_q(self, state)
+        return values
+
     def chunk_statistics(self, inputs, labels, weights=None, diagnostics=True):
         # Inline the differentiable body into the chunk compilation. Nested
         # compiled gradients can specialize on forward tensor values.

@@ -780,11 +780,16 @@ def observed_terms(labels, inputs, mean=losses.mean_valid, support=None):
     likelihood = tf.reduce_sum(
         tf.where(support["matches"], probability, 0.0), (1, 2)
     )
-    return {
-        "payment_nll": mean(
-            -tf.math.log(tf.maximum(likelihood, 1e-30)), supported
-        ),
-    }
+    nll = -tf.math.log(tf.maximum(likelihood, 1e-30))
+    if "event_adjustment" in labels:
+        # Correct the surviving event factor, preserving observed amounts,
+        # deposits and the immediate boundary likelihood.
+        correction = tf.reduce_sum(
+            labels["event_adjustment"] * tf.math.log(tf.maximum(event, 1e-6)),
+            -1,
+        )
+        nll -= tf.where(labels["boundary_event"] == 0, correction, 0.0)
+    return {"payment_nll": mean(nll, supported)}
 
 
 def observed_payoff(labels, inputs, support=None):

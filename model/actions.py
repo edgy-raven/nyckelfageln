@@ -270,7 +270,9 @@ def policy_candidates(request):
     return list({(row[0], row[1]): row for row in result}.values())
 
 
-def select_policy_action(request, outputs, batch_index, temperature=0.0):
+def select_policy_action(
+    request, outputs, batch_index, temperature=0.0, *, q_greedy=False
+):
     candidates = policy_candidates(request)
     if not candidates:
         return None, {"candidate_count": 0, "probability": 1.0}
@@ -278,6 +280,11 @@ def select_policy_action(request, outputs, batch_index, temperature=0.0):
     scores = numpy.asarray(outputs[candidates[0][0]])[
         batch_index, [code for _, code, _, _ in candidates]
     ]
+    if q_greedy:
+        if not numpy.isfinite(scores).all() or (scores <= -1e8).any():
+            raise ValueError("Missing legal Q value")
+        _, _, action, metadata = candidates[int(numpy.argmax(scores))]
+        return action, metadata
     weights = numpy.exp(scores - scores.max())
     probability = weights / weights.sum()
     if temperature > 0:

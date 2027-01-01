@@ -1,4 +1,4 @@
-"""Q-weighted imitation, duplicate replay and evaluation."""
+"""Supervised initialization, policy improvement and evaluation."""
 
 PASSES = 12
-QUARTERS = 4
+MATCHES_PER_CYCLE = 3

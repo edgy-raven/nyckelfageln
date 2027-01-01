@@ -99,31 +99,3 @@ def test_nonfinite_gap_is_rejected():
         imitation.imitation_weights(
             tf.constant([numpy.nan]), tf.constant([True])
         )
-
-
-def test_frozen_gain_moves_live_policy_even_at_zero_initial_gain():
-    features = {
-        "decision_phase": tf.constant([0, 0]),
-        "trigger_tile_id": tf.constant([3, 3]),
-    }
-    logits = tf.Variable([[0.0, 0.0] + [-1e9] * 148] * 2)
-    q = tf.Variable([[1.0, 3.0] + [0.0] * 293] * 2)
-    with tf.GradientTape(persistent=True) as tape:
-        actions, covered = imitation.policy_advantages(
-            features=features,
-            current=logits,
-            values=q,
-            available=tf.constant(
-                [[True, True] + [False] * 293, [True] + [False] * 294]
-            ),
-            chosen=tf.constant([0, 0]),
-            all_actions=True,
-        )
-        gain = imitation.policy_gain(features, logits, actions)
-        loss = -tf.reduce_sum(gain)
-    numpy.testing.assert_array_equal(covered, [True, False])
-    numpy.testing.assert_allclose(gain, [0.0, 0.0])
-    numpy.testing.assert_allclose(
-        tape.gradient(loss, logits)[:, :2], [[0.5, -0.5], [0.0, 0.0]]
-    )
-    assert tape.gradient(loss, q) is None

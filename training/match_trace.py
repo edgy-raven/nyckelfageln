@@ -132,18 +132,19 @@ def prepare(path, *, group, root, predict, sizes):
     """Score every later decision once, summing within each player's hand."""
     import tensorflow as tf
 
-    from training import match_learning, monitor, replay_mix
+    from training import forecast, match_learning, monitor, replay_mix
 
     size = sizes[group.rank]
     slots = np.repeat(np.arange(len(sizes)), sizes // np.gcd.reduce(sizes))
     examples = []
-    policies = {}
+    policies = []
+    sampled = []
     lengths = []
     hands = {}
     for unit in replay_mix.units(path):
         _, seed, hand, _, actor, _ = HEADER.unpack_from(unit[0])
-        # Keep all rotations of the same actor and hand on one worker.
-        if slots[(seed * 31 + hand * 7 + actor) % len(slots)] != group.rank:
+        # Opponent forecasts need all four seats in the same rotation.
+        if slots[(seed * 31 + hand * 7) % len(slots)] != group.rank:
             continue
         lengths.append(len(unit))
         for payload in unit:
@@ -155,47 +156,66 @@ def prepare(path, *, group, root, predict, sizes):
             # Greedy games have a point-mass behavior policy, hence zero
             # correction. Only sampled games require an inference pass.
             if policy is not None:
-                policies[len(examples)] = policy
-                hands.setdefault((seed, seat, hand, actor), []).append(
-                    (order, len(examples))
+                hands.setdefault((seed, seat, hand), []).append(
+                    (order, actor, len(sampled))
                 )
+                sampled.append(len(examples))
+                policies.append(policy)
             # Four seats produce millions of rows. Keep only compressed
             # observations resident while shuffling the four sweeps.
             examples.append(zlib.compress(row, 1))
-    chains = [sorted(rows) for rows in hands.values()]
-    later = [i for chain in chains for _, i in chain[1:]]
-    steps = (len(later) + size - 1) // size
+    count = len(sampled)
+    steps = (count + size - 1) // size
     maximum = int(group.maximum(tf.constant(steps, tf.int32)))
-    values = np.zeros(len(examples), np.float32)
+    gaps = np.empty((count, forecast.WIDTH), np.float32)
+    stops = np.zeros((count, 4), bool)
     for start in range(0, maximum * size, size):
         if start % (128 * size) == 0 and group.control(root, 0)[0]:
             return None
-        indices = later[start : start + size]
-        if indices:
-            with tf.device("/CPU:0"):
-                batch = match_learning.decode(
-                    tf.constant([zlib.decompress(examples[i]) for i in indices])
-                )
-            mu = behavior([policies[i] for i in indices])
-            if not np.allclose(mu.sum(1), 1) or np.any(
-                mu[~batch["legal"].numpy()]
-            ):
-                raise ValueError("Invalid logged behavior distribution")
-            values[indices] = predict(
-                logged=tf.constant(mu),
-                **{
-                    k: batch[k]
-                    for k in ("features", "head", "legal", "chosen", "expert")
-                },
+        indices = sampled[start : start + size]
+        if not indices:
+            continue
+        block = slice(start, start + len(indices))
+        with tf.device("/CPU:0"):
+            batch = match_learning.decode(
+                tf.constant([zlib.decompress(examples[i]) for i in indices])
+            )
+            stops[block, 0] = forecast.ready_after(
+                batch["features"], batch["chosen"]
             ).numpy()
-    if not np.isfinite(values).all():
-        raise ValueError("Nonfinite match action gaps")
+            stops[block, 1:] = batch["labels"]["opponent_shanten"].numpy() == 0
+        mu = behavior(policies[block])
+        if not np.allclose(mu.sum(1), 1) or np.any(mu[~batch["legal"].numpy()]):
+            raise ValueError("Invalid logged behavior distribution")
+        gaps[block] = predict(
+            logged=tf.constant(mu),
+            **{
+                k: batch[k]
+                for k in ("features", "head", "legal", "chosen", "expert")
+            },
+        ).numpy()
+        if not np.isfinite(gaps[block]).all():
+            raise ValueError("Nonfinite match action gaps")
+    # Store compact corrections only for sampled rows, once per fit.
+    controls = np.empty((count, forecast.PACKED), np.float16)
+    later = 0
+    for chain in hands.values():
+        chain.sort()
+        later += len(chain) - len({actor for _, actor, _ in chain})
+        forecast.backward(chain, gaps, stops, controls)
     adjust = np.zeros(len(examples), np.float32)
-    for chain in chains:
-        total = 0.0
-        for _, i in reversed(chain):
-            adjust[i] = -total
-            total += values[i]
+    adjust[sampled] = controls[:, 0]
+    lookup = np.full(len(examples), -1, np.int32)
+    lookup[sampled] = np.arange(count, dtype=np.int32)
+    nonzero = {}
+    for name, part in (
+        ("event", forecast.EVENT),
+        ("route", forecast.ROUTE),
+        ("reach", forecast.REACH),
+        ("yaku", forecast.YAKU),
+        ("score", forecast.SCORE),
+    ):
+        nonzero[name] = int(np.count_nonzero(controls[:, part]))
     monitor.write_json(
         root / f"match-trace-{path.stem}-rank-{group.rank}.json",
         dict(
@@ -203,10 +223,15 @@ def prepare(path, *, group, root, predict, sizes):
             pairs=lengths.count(2),
             critic=len(examples),
             sampled=len(policies),
-            later_actions=len(later),
+            later_actions=later,
+            forecast_nonzero=nonzero,
             nonzero=int(np.count_nonzero(adjust)),
             rms=float(np.sqrt(np.mean(adjust**2))),
         ),
     )
-    rows = iter(zip(examples, adjust, strict=True))
+    zero = np.zeros(forecast.PACKED, np.float16)
+    rows = (
+        (raw, controls[i] if i >= 0 else zero)
+        for raw, i in zip(examples, lookup.tolist(), strict=True)
+    )
     return [tuple(next(rows) for _ in range(n)) for n in lengths]

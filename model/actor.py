@@ -3,7 +3,7 @@
 import tensorflow as tf
 
 from log_dataset import call_states
-from model import actions, beliefs, payment_scoring
+from model import actions, beliefs, candidate_predictions, payment_scoring
 
 
 class CompletionProjection(tf.keras.layers.Dense):
@@ -359,6 +359,37 @@ class FinalCandidates(tf.keras.layers.Layer):
         )
 
 
+def candidate_heads(features, values):
+    """Project the joint action axis onto each native decision head."""
+    return dict(
+        (
+            ("discard_policy_logits", values[:, :37]),
+            ("riichi_policy_logits", values[:, 37:111]),
+            ("kan_action_logits", values[:, 260:295]),
+            (
+                "win_decision_logits",
+                tf.gather(values, [111, 260], axis=1),
+            ),
+            (
+                "response_policy_logits",
+                tf.concat(
+                    [
+                        values[:, 111:260],
+                        tf.gather(
+                            values,
+                            261
+                            + tf.cast(features["trigger_tile_id"], tf.int32),
+                            axis=1,
+                            batch_dims=1,
+                        )[:, None],
+                    ],
+                    axis=1,
+                ),
+            ),
+        )
+    )
+
+
 def distribution(outputs, heads, legal):
     """Normalize over the exact native candidates used by the collector."""
     logits = tf.stack(
@@ -393,14 +424,7 @@ class CallPolicy(tf.keras.Model):
         outputs = {
             name: self.policy.output[name] for name in self.readout_heads
         }
-        independent = {
-            name: outputs[name]
-            for name in (
-                "win_decision_logits",
-                "route_affinity_logits",
-                "candidate_ron_logits",
-            )
-        }
+        independent = {"win_decision_logits": outputs["win_decision_logits"]}
         join = self.policy.get_layer("final_candidates")
         projection = self.policy.get_layer("final_pass")
         normalize = self.policy.get_layer("final_pass_normalized")
@@ -442,7 +466,10 @@ class CallPolicy(tf.keras.Model):
             "riichi_policy_logits",
             "kan_action_logits",
         )
-        self.readout_heads = head_names
+        self.current = beliefs.CurrentBeliefs()
+        self.readout_heads = tuple(
+            name for name in head_names if name in actions.TRAIN_POLICY_HEADS
+        )
         self.evidence_inputs = (
             "candidate",
             "selected",
@@ -451,7 +478,9 @@ class CallPolicy(tf.keras.Model):
             "ron_eligibility_logits",
         )
         self.readout_inputs = (
-            *self.evidence_inputs,
+            "route_affinity_logits",
+            "candidate_ron_logits",
+            "selected",
             "decision_move",
             "policy_context",
             "head_features",
@@ -463,7 +492,7 @@ class CallPolicy(tf.keras.Model):
                 policy.input,
                 {name: policy.output[name] for name in self.readout_inputs},
             ],
-            {name: policy.output[name] for name in head_names},
+            {name: policy.output[name] for name in self.readout_heads},
             name="candidate_readout",
         )
         # Bind the call only. Registering the same layers under another
@@ -590,21 +619,35 @@ class CallPolicy(tf.keras.Model):
         )
 
     def candidate_heads(self, features, outputs, score_policy):
-        read = self.readout if score_policy else self.candidate_evidence
-        names = self.readout_inputs if score_policy else self.evidence_inputs
-        outputs.update(
-            read([features, {name: outputs[name] for name in names}])
+        evidence = self.candidate_evidence(
+            [features, {name: outputs[name] for name in self.evidence_inputs}]
         )
+        outputs.update(evidence)
+        outputs["critic_ron"] = evidence["candidate_ron_logits"]
+        if score_policy:
+            outputs["candidate_ron_logits"] = candidate_predictions.RonRisk(
+                dtype="float32"
+            )(
+                [
+                    outputs["current_ron_eligibility_logits"],
+                    outputs["current_opponent_wait_logits"],
+                    features,
+                    outputs["selected"],
+                ]
+            )
+            outputs.update(
+                self.readout(
+                    [
+                        features,
+                        {name: outputs[name] for name in self.readout_inputs},
+                    ]
+                )
+            )
 
     def call(self, features, training=False, score_policy=True, include_q=True):
         features = call_states.with_completion(features)
         current = call_states.base(features)
-        if score_policy:
-            outputs = self.encode(current, training=training)
-            condition = self.condition
-        else:
-            outputs = self.encode_critic(current)
-            condition = self.condition_critic
+        outputs = self.encode_critic(current)
         count = tf.shape(features["post_call_owner"])[0]
         capacity = tf.maximum(count, 1)
         if self.bucket_calls:
@@ -658,7 +701,9 @@ class CallPolicy(tf.keras.Model):
             }
         )
         called.update(
-            condition({name: called[name] for name in self.condition_inputs})
+            self.condition_critic(
+                {name: called[name] for name in self.condition_inputs}
+            )
         )
         child_rows = tf.where(
             (called["selected"][:, 0] < count) & (called["selected"][:, 1] < 37)
@@ -686,6 +731,26 @@ class CallPolicy(tf.keras.Model):
         )
         order = tf.argsort(selected[:, 0] * 295 + selected[:, 1], stable=True)
         if score_policy:
+            # All completion and critic inputs above use match-trained beliefs.
+            immediate = self.current(current, outputs)
+            # A hypothetical call reuses the parent's corrected posterior.
+            for local in (outputs, called):
+                evidence = {name: local[name] for name in self.condition_inputs}
+                for name in (
+                    *beliefs.BELIEF_HEADS,
+                    "opponent_wait_logits",
+                    "ron_eligibility_logits",
+                ):
+                    value = immediate[name]
+                    if local is called:
+                        value = tf.gather(value, owners)
+                    if name in beliefs.BELIEF_HEADS:
+                        evidence[name] = value
+                    else:
+                        local["current_" + name] = value
+                local["policy_context"] = self.condition(evidence)[
+                    "policy_context"
+                ]
             joint = tf.concat(
                 [
                     outputs["decision_move"],
@@ -700,6 +765,8 @@ class CallPolicy(tf.keras.Model):
             called["policy_context"] += tf.gather(pooled, owners)
         self.candidate_heads(current, outputs, score_policy)
         self.candidate_heads(called_features, called, score_policy)
+        if score_policy:
+            outputs.update(immediate)
         # Shared neural and hand context follows the accepted-call state.
         # Public event legality remains attached to the original call window.
         for rows, local in ((current, outputs), (called_features, called)):
@@ -790,6 +857,7 @@ class CallPolicy(tf.keras.Model):
             "structure",
             "route_affinity_logits",
             "candidate_ron_logits",
+            "critic_ron",
             "candidate_context",
             "candidate_completion",
             "reach_logits",
@@ -836,33 +904,9 @@ class CallPolicy(tf.keras.Model):
                 adjustment,
                 [tf.shape(outputs["board"])[0], 295],
             )
-            for name, local_correction in (
-                ("discard_policy_logits", correction[:, :37]),
-                ("riichi_policy_logits", correction[:, 37:111]),
-                ("kan_action_logits", correction[:, 260:295]),
-                (
-                    "win_decision_logits",
-                    tf.gather(correction, [111, 260], axis=1),
-                ),
-                (
-                    "response_policy_logits",
-                    tf.concat(
-                        [
-                            correction[:, 111:260],
-                            tf.gather(
-                                correction,
-                                261
-                                + tf.cast(
-                                    features["trigger_tile_id"], tf.int32
-                                ),
-                                axis=1,
-                                batch_dims=1,
-                            )[:, None],
-                        ],
-                        axis=1,
-                    ),
-                ),
-            ):
+            for name, local_correction in candidate_heads(
+                features, correction
+            ).items():
                 outputs[name] += local_correction
             threat = outputs["public_threat"]
             flags = current["rb1_riichi"]

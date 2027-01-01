@@ -68,11 +68,11 @@ corresponding declaration survives the preempting claim.
 | Conditional settlement likelihood | Trains the observed immediate/survival settlement branch and shared context |
 | Alternative ron amounts | Train the shared score-cell projection and immediate score readout with detached player context |
 | Conditional raw-Q regression | Trains the value readout, event attention and decision features. Settlement state, player context and gate probabilities are detached |
-| Candidate route supervision | Trains the readout and shared candidate/board encodings |
+| Candidate route supervision | Match replay trains the readout and shared candidate/board encodings |
 | Immediate ron supervision | Actual waits train eligibility and the shared encoder directly. Combined risk is diagnostic. |
 | Belief consumed by another prediction | Detached at the consumption boundary |
 | Predictive memory, predictive moves and beliefs consumed by the actor | Detached |
-| Policy losses through the private actor upper encoder | Train the decision reader and move correction, candidate attention and private policy layers |
+| Human imitation | Update private policy evidence, threat context, refinement, candidate pooling and action heads. Train private current-state corrections on direct labels. Freeze match predictions and shared inputs |
 | Q and boundary components consumed by actor or policy optimization | Detached |
 | Upper `actor_board` consumed by Q | Shared by Q, settlement and policy |
 | Policy evidence, refinement, capacity and final action readouts | No Q gradient |
@@ -110,7 +110,10 @@ simulated continuation. Exact archive sidecars preserve the original record
 order and validate the source identity before joining labels.
 
 Warm starts load compatible weights; incompatible architectures require an
-explicit checkpoint migration.
-The match fit trains conditional Q. Weighted imitation uses a frozen copy
-of the post-match network and excludes the dedicated Q parameters from
-its optimizer. Shared features can still change live Q estimates.
+explicit checkpoint migration. Q initialization is a warm-up of the learned
+J estimates, settlement and beliefs. It starts with fresh optimizer, cursor,
+seed and zero exposure/step counters; Q continues fitting in later stages.
+
+The MMD mirror snapshots the complete network before critic fitting, including
+the boundary and surviving settlement-event probabilities read by its actor. It remains fixed through
+the critic and actor phases; copying only actor layers is insufficient.

@@ -420,11 +420,13 @@ class Tenpai(tf.keras.layers.Layer):
         residual = tf.reduce_sum(
             probability[..., None, :] * (34 * attention - 1), axis=-1
         )
-        ready = calibrated_waits(base + residual + correction, expected)
+        raw = base + residual + correction
+        ready = calibrated_waits(raw, expected)
         return (
             shanten,
             tf.concat([ready[..., None, :], waits[..., 1:, :]], 2),
             count,
+            raw,
         )
 
 
@@ -695,6 +697,7 @@ class Beliefs(tf.keras.Model):
                 raw_shanten,
                 outputs[BELIEF_HEADS[1]],
                 outputs["wait_count_logits"],
+                outputs["uncalibrated_wait"],
             ) = self.tenpai(
                 outputs[BELIEF_HEADS[0]],
                 outputs[BELIEF_HEADS[1]],
@@ -722,6 +725,7 @@ class Beliefs(tf.keras.Model):
                 -1e4,
                 raw_shanten,
             )
+            outputs["concealed_scores"] = outputs[BELIEF_HEADS[2]]
             outputs[BELIEF_HEADS[2]] = self.expected_counts(
                 [outputs[BELIEF_HEADS[2]], inputs]
             )
@@ -898,3 +902,59 @@ def completion_loss_terms(labels, outputs, mean=losses.mean_valid):
         labels["round_completion_score"][:, :1] >= 0,
     )
     return metrics
+
+
+class CurrentBeliefs(tf.keras.layers.Layer):
+    """Policy-side corrections. The critic reads the original posteriors."""
+
+    def __init__(self):
+        super().__init__(dtype="float32", name="current_beliefs")
+        self.tile = self.add_weight(
+            name="tile", shape=(128, 17), initializer="zeros"
+        )
+
+    def load_own_variables(self, store):
+        if len(store) == 0:
+            for w in self.weights:
+                w.assign(tf.zeros_like(w))
+        else:
+            super().load_own_variables(store)
+
+    def call(self, features, outputs):
+        hidden = tf.stop_gradient(outputs["belief_tile_hidden"])
+        # Per opponent, pool four shanten and six wait-count adjustments.
+        # Each tile also predicts four ukeire, ordinary/red count and ron.
+        delta = tf.matmul(hidden, self.tile)
+        pooled = tf.reduce_mean(delta[..., :10], axis=2)
+        shanten = outputs[BELIEF_HEADS[0]]
+        shanten = tf.where(shanten > -1e4, shanten + pooled[..., :4], shanten)
+        count = outputs["wait_count_logits"] + pooled[..., 4:]
+        expected = tf.reduce_sum(
+            tf.nn.softmax(count) * [1.0, 2.0, 3.0, 4.0, 7.0, 13.0],
+            -1,
+            keepdims=True,
+        )
+        waits = outputs[BELIEF_HEADS[1]][..., 1:, :] + tf.transpose(
+            delta[..., 11:14], [0, 1, 3, 2]
+        )
+        ready = calibrated_waits(
+            outputs["uncalibrated_wait"] + delta[..., 10], expected
+        )
+        counts = outputs["concealed_scores"] + tf.concat(
+            [delta[..., 14], tf.gather(delta[..., 15], [4, 13, 22], axis=2)],
+            axis=2,
+        )
+        current = {
+            BELIEF_HEADS[0]: shanten,
+            BELIEF_HEADS[1]: tf.concat([ready[..., None, :], waits], axis=2),
+            BELIEF_HEADS[2]: ExpectedCounts(dtype="float32")(
+                [counts, features]
+            ),
+            "wait_count_logits": count,
+            "ron_eligibility_logits": outputs["ron_eligibility_logits"]
+            + delta[..., 16],
+        }
+        current["opponent_wait_logits"] = StructuralWait(dtype="float32")(
+            current
+        )
+        return current

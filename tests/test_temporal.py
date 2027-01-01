@@ -68,7 +68,7 @@ def test_decision_queries_and_gradient_ownership():
     tf.keras.utils.set_random_seed(5467)
     features = self_play.initial_features(5467)
     net = export.build_network(features)
-    assert net.count_params() == 22599537
+    assert net.count_params() == 22601713
     policy = net.actor.policy
     assert policy.get_layer("predictive_reader").expand.units == 2048
     assert policy.get_layer("decision_reader").expand.units == 1792

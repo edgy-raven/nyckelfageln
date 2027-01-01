@@ -8,6 +8,7 @@ import tensorflow as tf
 
 from training import (
     focus_categories,
+    forecast,
     imitation,
     match_trace,
     monitor,
@@ -28,13 +29,15 @@ def batch_rows(rows, paired, size, padding):
     raw = [zlib.decompress(row[0]) for row in rows] + [padding] * (size - count)
     with tf.device("/CPU:0"):
         batch = decode(tf.constant(raw))
+    trace = np.zeros((size, forecast.PACKED), np.float32)
+    if count:
+        trace[:count] = [row[1] for row in rows]
     batch.update(
         local_count=tf.constant(count, tf.int32),
         paired=np.arange(size) < paired,
         critic=np.arange(size) < count,
-        q_adjustment=np.asarray(
-            [row[1] for row in rows] + [0.0] * (size - count), dtype=np.float32
-        ),
+        q_adjustment=trace[:, 0],
+        forecast=trace,
     )
     return batch
 

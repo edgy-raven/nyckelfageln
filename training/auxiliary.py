@@ -4,6 +4,7 @@ import tensorflow as tf
 
 from log_dataset import records
 from model import beliefs, candidate_predictions, critic, losses
+from training import forecast
 
 LABELS = records.BELIEF_LABELS
 
@@ -30,7 +31,15 @@ def objective_terms(metrics, supervised):
 
 
 def reduce_terms(
-    *, features, labels, outputs, chosen, valid, terms, critic_statistics=None
+    *,
+    features,
+    labels,
+    outputs,
+    chosen,
+    valid,
+    terms,
+    critic_statistics=None,
+    trace=None
 ):
     """Reduce row metrics and the eight supervised heads in one collective."""
     means = losses.MaskedMeans()
@@ -61,17 +70,49 @@ def reduce_terms(
             labels["round_completion_score"][:, 0] >= 0, tf.float32
         )
         supervised["completion_reach_loss"] = mean(
-            tf.nn.sigmoid_cross_entropy_with_logits(
-                labels=target, logits=reach
+            (
+                forecast.binary_cost(reach, target, trace[:, forecast.REACH])
+                if trace is not None
+                else tf.nn.sigmoid_cross_entropy_with_logits(
+                    labels=target, logits=reach
+                )
             ),
             tf.broadcast_to(
                 ((chosen >= 0) & (chosen < 111))[:, None], tf.shape(target)
             ),
         )
-        supervised.update(beliefs.completion_loss_terms(labels, outputs, mean))
-        supervised.update(
-            candidate_predictions.loss_terms(features, labels, outputs, mean)
-        )
+        if trace is None:
+            supervised.update(
+                beliefs.completion_loss_terms(labels, outputs, mean)
+            )
+            supervised.update(
+                candidate_predictions.loss_terms(
+                    features, labels, outputs, mean
+                )
+            )
+        else:
+            supervised.update(
+                forecast.completion_terms(labels, outputs, trace, mean)
+            )
+            supervised.update(
+                candidate_predictions.ron_terms(features, labels, outputs, mean)
+            )
+            # Only the chosen cut has a sampled continuation. Joint calls
+            # use the accepted child's route and its actual follow-up cut.
+            chosen_move = actions == tf.gather(chosen, rows)
+            cut = (actions < 111) | ((actions >= 112) & (actions < 260))
+            logits = outputs["route_affinity_logits"]
+            route = forecast.route_target(labels["round_completion_yaku"])
+            supervised["route_affinity_loss"] = losses.candidate_mean(
+                forecast.binary_cost(
+                    logits,
+                    tf.gather(route, rows),
+                    tf.gather(trace[:, forecast.ROUTE], rows),
+                ),
+                (chosen_move & cut)[:, None] & (logits > -1e8),
+                rows,
+                mean=mean,
+            )
         metrics["candidate_ron_loss"] = supervised.pop("candidate_ron_loss")
         return metrics, supervised
 

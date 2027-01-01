@@ -25,5 +25,6 @@ Recorded sampling tests run actual record decoding and category predicates;
 only the external dataset reader is substituted. Scenarios cover natural/focus
 alternation, priority/shortages, South-4 decisions, legal improving calls,
 sparse-call replica tails, missing-focus failure and early prefetch shutdown.
-Training tests cover replay order and exposure budgets, incomplete datasets, detached
-advantages and weight normalization with uneven replica batches.
+Schedule tests check checkpoint lineage, disjoint pass/stream seed ranges and
+failure preventing the next stage. The mirror test checks its analytic optimum
+and detached targets rather than implementation-specific helper structure.

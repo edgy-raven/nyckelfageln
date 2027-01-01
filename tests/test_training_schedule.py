@@ -1,10 +1,87 @@
-"""Weighted pass boundaries, replay ordering and checkpoint handoff."""
+"""The supported schedule preserves checkpoint lineage and stop boundaries."""
 
 import json
+import subprocess
 import sys
 import types
 
 import pytest
+
+from training import run
+
+
+def test_both_stages_use_scored_replay_and_distinct_seeds():
+    args = types.SimpleNamespace(
+        data="records",
+        initial="accepted.weights.h5",
+        replay="parent.gz",
+        output="new-run",
+        batch_size=5120,
+        seed=941,
+    )
+    first, second = [
+        dict(zip(cmd[3::2], cmd[4::2])) for cmd in run.stages(args)
+    ]
+    assert first == {
+        "--stage": "unweighted",
+        "--seed": "941",
+        "--initial": args.initial,
+        "--replay": args.replay,
+        "--output": "new-run/unweighted",
+        "--batch-size": "5120",
+        "--data": args.data,
+    }
+    assert second == {
+        **first,
+        "--stage": "weighted",
+        "--seed": "1041",
+        "--initial": "new-run/unweighted/final.weights.h5",
+        "--replay": "new-run/unweighted/replay-12.gz",
+        "--output": "new-run/weighted",
+    }
+
+
+def test_failed_or_stopped_stage_never_advances(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run",
+            "--data",
+            "records",
+            "--initial",
+            "accepted.weights.h5",
+            "--output",
+            str(tmp_path),
+            "--replay",
+            "parent.gz",
+            "--batch-size",
+            "128",
+            "--seed",
+            "941",
+        ],
+    )
+    invoked = []
+
+    def fail(command, check):
+        assert check
+        invoked.append(command)
+        raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(run.subprocess, "run", fail)
+    with pytest.raises(subprocess.CalledProcessError):
+        run.main()
+    monkeypatch.setattr(
+        run.subprocess, "run", lambda command, check: invoked.append(command)
+    )
+    run.main()
+    assert len(invoked) == 2
+    assert (
+        json.loads((tmp_path / "schedule.json").read_text())[
+            "external_policies"
+        ]
+        == []
+    )
 
 
 def test_training_rejects_conversion_sample_before_starting(tmp_path):
@@ -27,8 +104,8 @@ def test_post_match_restart_freezes_without_scan_then_awaits_replay(
     (tmp_path / "dataset_summary.json").write_text(
         json.dumps(
             {
-                "partition_counts": [512],
-                "shard_manifest": [{"counts": [128]}] * 4,
+                "partition_counts": [384],
+                "shard_manifest": [{"counts": [128]}] * 3,
             }
         )
     )

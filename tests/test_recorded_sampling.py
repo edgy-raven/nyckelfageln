@@ -296,3 +296,25 @@ def test_scan_dataset_packs_across_exclusions_and_pads_only_tail(size):
     assert [r for x, n in batches for r in x[:n]] == [r for r in rows if r]
     with pytest.raises(ValueError, match="Incomplete"):
         list(training_data.scan_batches(source, size, len(rows) + 1))
+
+
+def test_weighted_cycle_visits_each_assigned_shard_once(monkeypatch):
+    from training import MATCHES_PER_CYCLE, PASSES
+
+    assert PASSES * MATCHES_PER_CYCLE == 36
+    manifest = [{"counts": [1] * 7} for _ in range(32)]
+    monkeypatch.setattr(
+        recorded_sampling.dataset_archive,
+        "summary",
+        lambda _: {"shard_manifest": manifest},
+    )
+    monkeypatch.delenv("NYCK_LEARNER_BATCHES", raising=False)
+    group = types.SimpleNamespace(replicas=5, rank=0)
+    shards = []
+    for stripe in range(MATCHES_PER_CYCLE):
+        assigned, _, _, counts = recorded_sampling.layout(
+            None, group, 5120, stripe=stripe
+        )
+        assert all(counts > 0)
+        shards.extend(i for rank in assigned for i in rank)
+    assert sorted(shards) == list(range(len(manifest)))

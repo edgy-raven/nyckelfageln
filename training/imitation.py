@@ -1,15 +1,14 @@
-"""Q-weighted expert imitation with settlement fitting."""
+"""Unweighted or Q-weighted expert imitation between match fits."""
 
 import tensorflow as tf
 
-from log_dataset import call_states, training_data
 from model import actions
 from model import actor as actor_layers
 from model import critic, joint_settlement
-from training import auxiliary, restoration, trainer
+from training import auxiliary, forecast, restoration, trainer
 
+REGRESSION_WEIGHT = 0.01
 IMITATION_BETA = 0.005
-POLICY_Q_WEIGHT = 12.0
 PAIR_WEIGHT = 0.25 * auxiliary.Q_MSE_WEIGHT
 MATCH_LEARNING_RATE = 2.5e-6
 
@@ -63,14 +62,7 @@ def actor_probabilities(features, current):
     )
 
 
-def policy_gain(features, current, advantages):
-    probabilities = actor_probabilities(features, current)
-    return tf.reduce_sum(probabilities * tf.stop_gradient(advantages), axis=1)
-
-
-def policy_advantages(
-    *, features, current, values, available, chosen, all_actions=False
-):
+def policy_advantages(*, features, current, values, available, chosen):
     """Center on the frozen policy and exclude incomplete Q coverage."""
     probabilities = actor_probabilities(features, current)
     coverage = tf.reduce_sum(
@@ -80,16 +72,11 @@ def policy_advantages(
         available, chosen, batch_dims=1
     )
     baseline = tf.reduce_sum(probabilities * values, axis=-1)
-    if all_actions:
-        centered = tf.where(
-            available & supported[:, None], values - baseline[:, None], 0.0
-        )
-        return tf.stop_gradient(centered), supported
     advantage = tf.gather(values, chosen, batch_dims=1) - baseline
     return tf.stop_gradient(tf.where(supported, advantage, 0.0)), supported
 
 
-def action_gaps(*, features, outputs, current, chosen, all_actions=False):
+def action_gaps(*, features, outputs, current, chosen):
     selected = outputs["selected"]
     active = critic.active_candidates(features, selected)
     available = (
@@ -106,7 +93,6 @@ def action_gaps(*, features, outputs, current, chosen, all_actions=False):
         current=current,
         values=q,
         available=available,
-        all_actions=all_actions,
         chosen=chosen,
     )
 
@@ -185,32 +171,48 @@ def alternative_payments(network, batch, outputs, tape):
     return tf.math.divide_no_nan(totals[:, 0], totals[:, 1]), totals[:, 1] > 0
 
 
-class ImitationTrainer:
-    """Use separate optimizers for match fitting and weighted imitation."""
+def candidate_regression(current, reference, legal):
+    """Mean squared change in relative scores over legal actions per row."""
+    delta = tf.where(legal, current - tf.stop_gradient(reference), 0.0)
+    count = tf.reduce_sum(tf.cast(legal, tf.float32), axis=1)
+    center = tf.math.divide_no_nan(tf.reduce_sum(delta, axis=1), count)
+    error = tf.where(legal, delta - center[:, None], 0.0)
+    return tf.math.divide_no_nan(tf.reduce_sum(error**2, axis=1), count)
 
-    def __init__(self, *, network, features, learning_rate):
-        self.network = network
-        self.feature_packing = training_data.PackedBatch(
-            call_states.base(features)
+
+def private_actor_variables(actor):
+    # actor_board and decision_move also feed Q. Only train downstream.
+    layers = (
+        actor.policy.get_layer("policy_evidence"),
+        actor.policy.get_layer("public_threat_context"),
+        actor.policy.get_layer("actor_refinement"),
+        actor.policy.get_layer("actor_refinement_1"),
+        actor.policy.get_layer("win_accept_logit"),
+        actor.candidate_pool,
+        actor.policy.get_layer("final_pass"),
+        actor.policy.get_layer("study_capacity"),
+        actor.policy.get_layer("final_scores"),
+        actor.response_global_scores,
+        actor.boundary_policy,
+        actor.completion_policy,
+        actor.rb1_sensei_prior,
+        actor.rb1_chasing_prior,
+    )
+    return [actor.ron_price] + [
+        weight for layer in layers for weight in layer.trainable_variables
+    ]
+
+
+class ImitationTrainer(trainer.CriticTrainer):
+    """Separate match prediction updates from private policy updates."""
+
+    def __init__(self, *, network, features, learning_rate, weighted):
+        super().__init__(network, features, learning_rate)
+        self.weighted = weighted
+        self.human_variables = (
+            private_actor_variables(network.actor)
+            + network.actor.current.trainable_variables
         )
-        self.optimizer = trainer.AdamW(
-            learning_rate=learning_rate, weight_decay=1e-4, clipnorm=1.0
-        )
-        self.optimizer.build(network.trainable_variables)
-        # The boundary gate reads the Q hidden layer. Exclude its weights
-        # from human AdamW, including decay, while keeping shared inputs live.
-        frozen = {
-            id(w)
-            for layer in (
-                network.actor.q_move,
-                network.critic.q_fusion,
-                network.critic.q_head,
-            )
-            for w in layer.trainable_variables
-        }
-        self.human_variables = [
-            w for w in network.trainable_variables if id(w) not in frozen
-        ]
         self.gather_size = None
         self.match_optimizer = trainer.AdamW(
             learning_rate=MATCH_LEARNING_RATE,
@@ -252,6 +254,9 @@ class ImitationTrainer:
             )
             if match:
                 critic_valid &= batch["critic"]
+                labels["event_adjustment"] = batch["forecast"][
+                    :, forecast.EVENT
+                ]
                 labels["paired"] = batch["paired"]
                 labels["replay"] = batch["critic"]
                 # The pair mean has its own denominator. Recompute the
@@ -275,19 +280,25 @@ class ImitationTrainer:
                     outputs, batch["head"], batch["legal"]
                 )
                 with tape.stop_recording():
-                    gaps = batch["frozen"][:, 0]
-                    baseline_supported = batch["frozen"][:, 1] > 0
-                    weights, weight_metrics = imitation_weights(
-                        gaps, valid & supported, self.gather_size
-                    )
+                    if self.weighted:
+                        gaps = batch["frozen"][:, 0]
+                        baseline_supported = batch["frozen"][:, 1] > 0
+                        weights, weight_metrics = imitation_weights(
+                            gaps, valid & supported, self.gather_size
+                        )
+                    else:
+                        weights = tf.cast(valid & supported, tf.float32)
                 cross_entropy = -tf.gather(
                     current, batch["expert"], batch_dims=1
                 )
                 terms = {"weighted_ce": (cross_entropy * weights, supported)}
-                terms["policy_q_gain"] = (
-                    policy_gain(features, current, batch["frozen"][:, 2:]),
-                    supported & baseline_supported,
-                )
+                if self.weighted:
+                    terms["candidate_regression"] = (
+                        candidate_regression(
+                            current, batch["frozen"][:, 2:], batch["legal"]
+                        ),
+                        supported,
+                    )
                 if diagnostics:
                     expert_matches = tf.math.top_k(
                         current, k=3
@@ -311,11 +322,12 @@ class ImitationTrainer:
                             "unweighted_ce": (cross_entropy, supported),
                         }
                     )
-                    terms["policy_v_coverage"] = (
-                        tf.cast(baseline_supported, tf.float32),
-                        supported,
-                    )
-                    terms["policy_advantage"] = (gaps, supported)
+                    if self.weighted:
+                        terms["policy_v_coverage"] = (
+                            tf.cast(baseline_supported, tf.float32),
+                            supported,
+                        )
+                        terms["policy_advantage"] = (gaps, supported)
             cost, known = alternative_payments(
                 self.network, batch, outputs, tape
             )
@@ -328,32 +340,51 @@ class ImitationTrainer:
                 chosen=batch["chosen"],
                 features=features,
                 labels=batch["labels"],
-                outputs=self.network.supervised_heads(
-                    features, outputs, training=True
+                outputs=(
+                    self.network.supervised_heads(
+                        features, outputs, training=True
+                    )
+                    if match
+                    else outputs
                 ),
                 valid=valid,
                 terms=terms,
                 critic_statistics=statistics,
+                trace=batch.get("forecast"),
             )
             groups = auxiliary.objective_terms(metrics, supervised)
-            if not match:
-                groups["supervised_loss"] = groups["belief_component"]
-                groups["q_component"] = tf.constant(0.0)
-            # Average over all valid decisions, keeping observed targets intact.
-            groups["supervised_loss"] += (
-                auxiliary.BELIEF_WEIGHT
-                * metrics["alternative_ron_nll"]
-                * metrics["alternative_ron_coverage"]
-            )
             if match:
+                groups["supervised_loss"] += (
+                    auxiliary.BELIEF_WEIGHT
+                    * metrics["alternative_ron_nll"]
+                    * metrics["alternative_ron_coverage"]
+                )
                 loss = (
                     groups["supervised_loss"]
                     + PAIR_WEIGHT * metrics["paired_q_loss"]
                 )
             else:
+                current_loss = tf.add_n(
+                    [
+                        supervised[name]
+                        for name in (
+                            "opponent_shanten_loss",
+                            "opponent_ukeire_loss",
+                            "opponent_hand_count_loss",
+                            "ron_eligibility_loss",
+                        )
+                    ]
+                )
+                groups["q_component"] = tf.constant(0.0)
+                groups["belief_loss"] = current_loss
+                groups["belief_component"] = (
+                    auxiliary.BELIEF_WEIGHT * current_loss
+                )
+                groups["supervised_loss"] = groups["belief_component"]
                 loss = metrics["weighted_ce"] + groups["supervised_loss"]
-                loss -= POLICY_Q_WEIGHT * metrics["policy_q_gain"]
-                metrics.update(weight_metrics)
+                if self.weighted:
+                    loss += REGRESSION_WEIGHT * metrics["candidate_regression"]
+                    metrics.update(weight_metrics)
         if not diagnostics:
             for name in (
                 "q_mse",

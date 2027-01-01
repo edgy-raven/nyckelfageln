@@ -1,7 +1,7 @@
 # Training objective
 
-Weighted restarts use 12 cycles, each split into four scored passes.
-A pass number identifies one match boundary, for 48 matches in total. Call the utility **J**:
+Weighted restarts use 12 cycles, each split into three scored passes.
+A pass number identifies one match boundary, for 36 match boundaries in total. Call the utility **J**:
 
 ```
 J = expected ST3 / 100 + 0.5 * (P(first) - P(fourth))
@@ -23,7 +23,7 @@ Observed `boundary_event` chooses the supervised conditional Q branch; the
 base target is J derived from the observed settlement. Conditional Q
 regression does not train the gate. Settlement likelihood supervises the gate and settlement.
 
-The fixed loss is:
+Match prediction losses use the following weights.
 
 ```
 1.1923115968276727 * (settlement NLL + alternative ron NLL + eight belief losses)
@@ -50,10 +50,16 @@ masked. Add 0.1 times mean wait-count cross-entropy to this group
 for fully labeled tenpai hands. Count distinct types in bins 1, 2, 3, 4,
 5–9 and 13. Ignore unsupported counts in this term. Structural wait probability remains the product of predicted
 tenpai and conditional completion probability, without a separate loss.
-Both human and match records supervise current beliefs from observed
-labels. The trace correction applies only to survival Q.
+Replay fits the base predictions. Human decisions supervise separate
+corrections for shanten, improving tiles including wait count, concealed
+counts and ron eligibility at the same belief coefficient. Only match
+replay fits route affinity. The policy and critic share its frozen logits
+during imitation.
+Use known labels with the same masks and per-decision denominators.
+Current facts use direct labels. Future outcomes use the replay controls
+below. Historical search-based route labels do not enter the replay loss.
 
-On both human and replay decisions, train the raw eligibility logit with
+On replay decisions, train the raw eligibility logit with
 binary cross-entropy against legal ron only for actual tenpai opponents
 whose concealed hand completes on the candidate tile. Publicly safe tiles,
 triple ron and non-waits contribute zero. Keep the original average over
@@ -62,7 +68,7 @@ of structural waits in the shared objective. The combined ron risk loss
 remains a diagnostic. Unknown payment amounts do not hide known legality.
 
 Alternative discards with a known legal ron payment train the existing
-immediate score cells on human and match rows. Remove honba and sum the
+immediate score cells on replay. Remove honba and sum the
 probability of all score states paying that amount. Average over supported
 claims per decision, then over valid decisions with zero for missing labels.
 Exclude the played move, triple ron, unknown amounts and old zero placeholders.
@@ -79,24 +85,27 @@ Human updates report errors against observed J without fitting conditional Q.
 
 ## Imitation
 
+Unweighted imitation adds recorded-action cross-entropy at coefficient one.
 Weighted imitation uses the frozen post-match teacher for the entire pass.
-For a recorded decision, let pi be the live policy and pi0 the teacher.
+For a recorded decision, let pi0 be the teacher policy.
 
 ```
 A(a) = Q0(a) - sum_b pi0(b) Q0(b)
 gap = A(recorded action)
 w_raw = exp(min(gap, 0) / 0.005)
 w = w_raw / mean(w_raw)
-policy_loss = mean(w * cross_entropy) - 12 * mean(sum_a pi(a) A(a))
+delta = log pi - log pi0
+regression = mean_legal((delta - mean_legal(delta))**2)
+policy_loss = mean(w * cross_entropy + 0.01 * regression)
 ```
 
 Nonnegative gaps receive raw weight one. Every 0.005 J of negative
 advantage multiplies the weight by exp(−1) before normalization.
 The scale stays fixed through warmup and across passes.
-The gain term uses all
-legal actions on covered rows, independently of the recorded move's weight.
-Missing Q coverage gives zero gap and excludes the row from the gain mean.
-Only pi receives gradients from gain. The frozen teacher scores each sampled batch. Human updates retain belief and settlement losses.
+Missing Q coverage gives zero gap. The frozen teacher scores each
+sampled batch. Center legal scores separately per decision so a common logit shift
+has no cost. Average the penalty across valid supported decisions without
+advantage weighting. The frozen teacher provides both targets in one call.
 Each weighted human update reports the global `imitation_beta` and
 `hinge_ess_fraction`. The diagnostic ESS fraction equals the squared
 mean weight divided by the mean squared weight on eligible rows.
@@ -105,13 +114,27 @@ Natural-stream agreement is reported separately from the focused examples.
 
 `NYCK_EXCLUDED_SEATS` can name a text file with one exact
 `game_id:zero_based_seat` per line. These seats are censored in the
-benchmark Q scan and skipped in both recorded sampling streams. Other seats
+training Q scan and skipped in both recorded sampling streams. Other seats
 still see the full public history. Validation and match replay are unchanged.
 With `--eligible-positions N`, each cycle spends N exposures including
 all replay updates. Without it, N is the full partition size. Weighted
-pass k ends at floor(k N / 4) cumulative exposures. Each worker takes
-every fourth assigned shard starting at offset (k − 1) modulo four.
-Count eligible and censored rows when preparing the filtered data.
+pass k ends at floor(k N / 3) cumulative exposures. Each worker takes
+every third assigned shard starting at offset (k − 1) modulo three.
+Count eligible and censored rows when preparing the filtered data. Unweighted cycles remain whole.
+
+## Separate self-play policy improvement
+
+The mirror is a complete own-network snapshot made before collecting a round
+and fitting its critic. It remains fixed through both optimizer phases.
+
+```
+policy_loss = -sum_a (policy(a) - mirror(a)) * stop_gradient(Q(a))
+              + 0.3 * KL(policy || mirror)
+```
+
+Actor updates also include the eight supervised belief losses at the fixed
+belief-group coefficient. Q/settlement fitting is the preceding critic phase.
+There is no second KL term or outside reference model.
 
 ## Gradients and optimization
 
@@ -125,24 +148,29 @@ is detached. See [constraints](../model/CONSTRAINTS.md) for the full boundary.
 
 AdamW uses weight decay 1e-4 and per-variable norm clipping at one after global
 gradient summation. BF16 compute and FP32 variables/probabilities are retained.
-Supervised belief readouts have 10% training dropout; consumed predictions,
+Replay belief readouts have 10% training dropout; consumed predictions,
 shared encoders and settlement/Q readouts remain deterministic.
 
 ## Acceptance
 
-Evaluate every checkpoint on 10,000 fresh duplicate South games against
-the incumbent champion. Sample both policies at temperature 0.5. On a
-positive full-match ST3 difference, play another 10,000 games greedily
-against that same champion. Promote only after two strictly positive
-differences. A tie or loss retains the incumbent. After promotion, play
-10,000 greedy games against the fixed R1 reference for diagnosis. Continue
-training from the latest pass regardless of the results.
+Evaluate every checkpoint on up to 10,000 fresh duplicate South games against
+the incumbent champion. Sample both policies at temperature 1.0. On a
+margin above +1 ST3/game, play up to 10,000 games greedily
+against that same champion. Promote only if both margins exceed
++1 ST3/game. Otherwise retain the incumbent. Promotion ends evaluation.
+If either margin is at or below +1 ST3/game, play up to 10,000 games with the
+challenger maximizing action Q against the same champion's greedy actor.
+Apply the [planned interval checks](EVALUATION.md#reusing-duplicate-games)
+to each match, including the Q diagnostic. Include its games in
+replay without a promotion vote.
+Continue training from the latest pass regardless of the results.
 Completion does not deploy a model.
 
 ## Duplicate replay during imitation
 
 Recover every identifiable nonforced decision from all four seats of
-all 10,000 games of each match, including losses and R1. Include ordinary discards, riichi and dama with their
+all completed games of each match, including losses. Include ordinary
+discards, riichi and dama with their
 cuts, pass or call with the accepted follow-up discard, kans and win
 decisions. Exclude ambiguous preempted responses and locked cuts.
 Every eligible decision trains Q, settlement and the eight beliefs,
@@ -162,8 +190,8 @@ decision. The middle two independently shuffle the units qualifying for
 a public focus category, including calls and riichi. Include both halves
 if either qualifies. Compute action traces before the first sweep and
 collect focus categories as that sweep trains. Charge all repeated rows
-to the quarter budget. If the four
-sweeps would consume the entire quarter, use one full and one focused
+to the pass budget. If the four
+sweeps would consume the entire pass, use one full and one focused
 sweep, or only one full sweep if necessary. Require room for human updates
 after processing every unique row. Use separate
 AdamW moments, a peak learning rate of 2.5e-6 and the same warmup
@@ -180,7 +208,25 @@ minus the sum of later own-seat action advantages in the same hand. Use
 frozen pre-fit Q values and center each later decision on the acting
 policy's recorded probabilities. Omit forced and preempted choices.
 A greedy policy puts all mass on its selected move, giving zero correction.
-Immediate outcomes retain J. Add
+Immediate outcomes retain J.
+
+Apply the same Expected SARSA(1) correction to each forecast in its own
+units. For action forecast F, subtract the sum of later differences
+F(s,b) - sum_a mu(a|s) F(s,a) from its outcome indicator. Use the logged
+distribution mu and one frozen predictor before any replay updates.
+State forecasts include the current difference. Keep rotations and hands
+separate. Use each seat's own actions for its completion forecasts.
+Stop completion and route traces at observed tenpai. For a played cut
+(including a call and discard), label tanyao, flush and outside families
+from either scoring witness at first tenpai. No witness means no hit.
+
+Correct availability and joint yaku or score mass before computing the
+conditional loss. Signed controls can be negative. Bound their logits or
+log probabilities at hard masks. For surviving actions correct the terminal
+event likelihood using unconditional event estimates at later decisions.
+Keep immediate boundaries and conditional payout and deposit labels exact.
+
+Add
 
     0.25 * Q_MSE_WEIGHT * mean_pairs(((Q(a) - Q(b)) - (T(a) - T(b))) ** 2)
 
@@ -191,7 +237,11 @@ there are no pairs. No extra rollouts are simulated.
 
 Save the complete post-fit predictor as teacher-N.weights.h5. Copy its
 weights into an independent inference network for the whole imitation
-phase. Score the sampled legal actions under that snapshot. Keep the
-Q move adapter, fusion and readout outside human AdamW including decay.
-Shared encoder and boundary gate updates can still change live Q.
-Human rows train policy, beliefs and settlement.
+phase. Score the sampled legal actions under that snapshot. Human AdamW can update only
+policy evidence and public threat projections, both actor refinement
+blocks, win acceptance, candidate pooling, the final scorer and residual,
+response scores, boundary and completion policy projections, ron price
+and riichi priors, plus the current-state correction matrix.
+The policy reads detached corrected predictions. Q, settlement and
+completion forecasts use the original match predictions and stay fixed
+along with the shared encoder, including through weight decay.

@@ -3,12 +3,12 @@
 import time
 
 import numpy
-import scipy.sparse
 import tensorflow as tf
 
 from log_dataset import call_states, training_data
 from model import actor
 from training import (
+    forecast,
     imitation,
     monitor,
     recorded_data,
@@ -26,7 +26,9 @@ class Corrections:
         self.groups = {}
         self.keys = numpy.empty(count, numpy.int64)
         self.values = numpy.empty(count, numpy.float32)
-        self.weights = [] if weighted else None
+        self.weights = (
+            numpy.empty((count, 2), numpy.float32) if weighted else None
+        )
         self.size = 0
         self.censored = 0
 
@@ -52,8 +54,7 @@ class Corrections:
     def append(self, metadata, advantages):
         end = self.size + len(advantages)
         if self.weights is not None:
-            # Keep only active actions. Dense Q would cost over 1 KB per row.
-            self.weights.append(scipy.sparse.csr_matrix(advantages[:, 1:]))
+            self.weights[self.size : end] = advantages[:, 1:]
             advantages = advantages[:, 0]
         self.keys[self.size : end] = self.keys_for(
             metadata, len(advantages), insert=True
@@ -75,9 +76,8 @@ class Corrections:
         order = numpy.argsort(self.keys)
         self.keys = self.keys[order]
         if self.weights is not None:
-            self.weights = scipy.sparse.vstack(self.weights, format="csr")
-            self.rows = order.astype(numpy.int32)
-            if not numpy.isfinite(self.weights.data).all():
+            self.weights = self.weights[order]
+            if not numpy.isfinite(self.weights).all():
                 raise ValueError("Nonfinite imitation advantages")
         if numpy.any(self.keys[1:] == self.keys[:-1]):
             raise ValueError("Duplicate recorded decision")
@@ -112,7 +112,7 @@ class Corrections:
         if self.weights is None:
             return result
         weights = numpy.zeros((size, self.weights.shape[1]), numpy.float32)
-        weights[:count] = self.weights[self.rows[indices]].toarray()
+        weights[:count] = self.weights[indices]
         return result, weights
 
 
@@ -127,22 +127,15 @@ def sampled_teacher(teacher):
     def predict(features, head, legal, chosen):
         features = call_states.with_completion(features)
         outputs = teacher.actor(features, training=False, include_q=True)
-        advantages, supported = imitation.action_gaps(
+        current = actor.distribution(outputs, head, legal)
+        gaps, supported = imitation.action_gaps(
             features=features,
             outputs=outputs,
-            current=actor.distribution(outputs, head, legal),
+            current=current,
             chosen=chosen,
-            all_actions=True,
         )
-        gaps = tf.gather(advantages, chosen, batch_dims=1)
-        return tf.concat(
-            [
-                gaps[:, None],
-                tf.cast(supported[:, None], tf.float32),
-                advantages,
-            ],
-            axis=1,
-        )
+        summary = tf.stack([gaps, tf.cast(supported, tf.float32)], axis=1)
+        return tf.concat([summary, current], axis=1)
 
     return predict
 
@@ -169,22 +162,27 @@ def predictor(network, behavior=None):
         valid = restoration.trainable_decisions(features, head, legal)
         valid &= restoration.policy_target_supported(features, head, expert)
         adjustment = tf.where(valid & supported, gaps, 0.0)
+        if logged is not None:
+            extra = forecast.action_gaps(
+                outputs,
+                imitation.actor_probabilities(features, current),
+                chosen,
+                supported,
+            )
+            return tf.concat([adjustment[:, None], extra], axis=1)
         if behavior is None:
             return adjustment
         # The trace uses estimated behavior. Imitation uses the learner at
         # the same frozen instant, including its own legal-action baseline.
-        advantages, supported = imitation.action_gaps(
+        gaps, supported = imitation.action_gaps(
             features=features,
             outputs=outputs,
             current=actor.distribution(outputs, head, legal),
             chosen=chosen,
-            all_actions=True,
         )
-        gaps = tf.gather(advantages, chosen, batch_dims=1)
-        weights = tf.stack(
+        return tf.stack(
             [adjustment, gaps, tf.cast(supported, tf.float32)], axis=1
         )
-        return tf.concat([weights, advantages], axis=1)
 
     return predict
 
@@ -207,11 +205,11 @@ def scan(
     root,
     shard_limit=None,
     weighted=False,
-    quarter=None,
+    stripe=None,
 ):
     """Read every rank-local training row once before either sampler starts."""
     assigned, _, size, counts = recorded_sampling.layout(
-        data, group, batch_size, shard_limit, quarter=quarter
+        data, group, batch_size, shard_limit, stripe=stripe
     )
     shards = assigned[group.rank]
     count = int(counts[group.rank])

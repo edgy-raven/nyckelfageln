@@ -10,7 +10,12 @@ import numpy
 import tensorflow as tf
 
 from log_dataset import dataset_archive, records, training_data
-from training import QUARTERS, focus_categories, partitioning, self_play
+from training import (
+    MATCHES_PER_CYCLE,
+    focus_categories,
+    partitioning,
+    self_play,
+)
 
 
 def padding_record():
@@ -79,7 +84,7 @@ def category_pools(stream):
         yield candidates.numpy(), focus_categories.classify(batch)
 
 
-def layout(data, group, batch_size, shard_limit=None, *, quarter=None):
+def layout(data, group, batch_size, shard_limit=None, *, stripe=None):
     if batch_size < group.replicas:
         raise ValueError("Recorded batch size must cover every replica")
     summary = dataset_archive.summary(data)
@@ -97,8 +102,8 @@ def layout(data, group, batch_size, shard_limit=None, *, quarter=None):
         sizes = numpy.array(configured)
         local_size = configured[group.rank]
         assigned = partitioning.assign_shards(manifest, configured)
-    if quarter is not None:
-        assigned = [indices[quarter::QUARTERS] for indices in assigned]
+    if stripe is not None:
+        assigned = [indices[stripe::MATCHES_PER_CYCLE] for indices in assigned]
     if shard_limit:
         assigned = [indices[:shard_limit] for indices in assigned]
     counts = numpy.array(
@@ -119,11 +124,11 @@ def _batches(
     decode,
     exposure_budget=None,
     shard_limit=None,
-    quarter=None,
+    stripe=None,
 ):
     """Alternate natural and focused rows without stale eligibility."""
     assigned, sizes, local_size, counts = layout(
-        data, group, batch_size, shard_limit, quarter=quarter
+        data, group, batch_size, shard_limit, stripe=stripe
     )
     if min(counts) == 0:
         raise ValueError("Each replica needs at least one training record")

@@ -136,17 +136,32 @@ The checkpoint command uses the same duplicate South rules for every opponent.
 
 ## Reusing duplicate games
 
-Evaluate each weighted quarter with 10,000 games against the incumbent
+Evaluate each weighted pass with up to 10,000 games against the incumbent
 champion. Use `--stochastic` in `training.checkpoint_match` to sample both
-policies at temperature 0.5. A wall, actor, event and policy head determine
-a shared random draw across rotations. On a positive ST3 difference use
+policies at temperature 1.0. A wall, actor, event and policy head determine
+a shared random draw across rotations. Only above +1 ST3/game use
 `training.evaluate` without the flag to confirm greedily against the same
-opponent. A second positive difference promotes the challenger and triggers
-a greedy match with the pinned R1 reference. R1 has no promotion vote.
+opponent. Margins above +1 ST3/game in both matches promote the
+challenger and end evaluation. If either champion match scores at or
+below +1 ST3/game, use `training.evaluate --q-greedy`.
+Only the challenger switches to the exported `q_policy` signature. Take
+the maximum Q over legal joint actions, including any follow-up discard.
+Keep forced moves unchanged. A tie counts as a loss.
+The diagnostic supplies training records and has no promotion vote.
 
-Reserve 7,500 wall seeds per quarter. The three matches start at offsets
-0, 2,500 and 5,000. Keep unused offsets retired. Score all scheduled games
+Reserve 7,500 wall seeds per pass. Use offsets 0 for sampled play,
+2,500 for confirmation and 5,000 for the diagnostic. Keep unused offsets retired. Score all scheduled games
 before publishing the next replay. Use one directory per match.
+For matches scheduled with sequential stopping, finish each planned
+block before assigning more games. Check after 1,792, 3,584, 5,376,
+7,168 and 10,000 games. At each check use the central 99% paired
+bootstrap interval for ST3/game across 10,000 resamples of whole walls.
+Bonferroni allocation across five looks targets 95% simultaneous coverage
+per match, subject to bootstrap approximation. Between checks the live
+95% estimates are descriptive. Stop if the adjusted interval is entirely
+above or below +1. At 10,000 games use the point estimate. The unused
+seed suffix stays retired. All completed games feed replay.
+
 The evaluation uses all four rotations of every fresh wall. Score the full
 match before releasing any rows for learning. Extract with
 
@@ -163,12 +178,13 @@ Supply the initial replay archive to training.recorded with --replay.
 For subsequent passes publish replay-N.gz atomically to each learner's
 stage output directory after evaluating pass N. Every replica waits
 cooperatively for release. The [match fit](OBJECTIVE.md#duplicate-replay-during-imitation)
-runs before the teacher scores recorded decisions. The replay JSON receipt records the
+runs before the frozen human scan. The replay JSON receipt records the
 format, split, extraction counts and file digest.
 
-For [pipelined training](README.md#pipelined-weighted-training), pass N + 2
-consumes match N. Supply both opening archives and issue one advance file
-per match. Retain the last two archives for restart.
+Every worker waits for the final unweighted archive before completing
+the stage. Use the final weights and that archive as the next stage's
+--initial and --replay. Select a fresh stage seed. The learner initializes
+optimizer, warmup, cursor and exposure counters separately for each stage.
 
 Use a replay receipt with `ron_payments: true` for alternative settlement
 supervision. Older zero-filled amounts are ignored. Rebuild those records

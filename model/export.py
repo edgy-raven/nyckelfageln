@@ -10,7 +10,7 @@ import numpy
 import tensorflow as tf
 
 from log_dataset import call_states, scoring
-from model import actions, critic, joint_settlement
+from model import actions, actor, critic, joint_settlement
 from model import network as joint_network
 from model import outcomes
 
@@ -26,6 +26,21 @@ class ServingModel(tf.Module):
     def policy(self, **features):
         outputs = self.network.actor(features, training=False, include_q=False)
         return {name: outputs[name] for name in actions.TRAIN_POLICY_HEADS}
+
+    @tf.function
+    def q_policy(self, **features):
+        outputs = self.network.actor(features, training=False, include_q=True)
+        selected = outputs["selected"]
+        active = critic.active_candidates(features, selected)
+        values = tf.reduce_sum(
+            outputs["boundary_probability"] * outputs["conditional_q"], -1
+        )
+        dense = tf.tensor_scatter_nd_update(
+            tf.fill([tf.shape(features["decision_phase"])[0], 295], -1e9),
+            tf.boolean_mask(selected, active),
+            tf.boolean_mask(values, active),
+        )
+        return actor.candidate_heads(features, dense)
 
     @tf.function
     def serve(self, **features):
@@ -284,6 +299,9 @@ def run(args):
         str(pending / "saved_model"),
         signatures={
             "serving_default": signature,
+            "q_policy": module.q_policy.get_concrete_function(
+                **signature.structured_input_signature[1]
+            ),
             "policy": module.policy.get_concrete_function(
                 **signature.structured_input_signature[1]
             ),
@@ -293,6 +311,14 @@ def run(args):
     actual = loaded.signatures["serving_default"](**inputs)
     expected = module.serve(**inputs)
     policy = loaded.signatures["policy"](**inputs)
+    q = loaded.signatures["q_policy"](**inputs)
+    dense = tf.tensor_scatter_nd_update(
+        tf.fill([tf.shape(inputs["decision_phase"])[0], 295], -1e9),
+        actual["critic_action_indices"],
+        actual["critic_action_q"],
+    )
+    for name, value in actor.candidate_heads(inputs, dense).items():
+        numpy.testing.assert_allclose(q[name], value, rtol=2e-4, atol=1e-3)
     for name, value in policy.items():
         numpy.testing.assert_allclose(value, actual[name], rtol=2e-4, atol=1e-3)
         numpy.testing.assert_array_equal(

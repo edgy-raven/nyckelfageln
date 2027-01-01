@@ -9,10 +9,13 @@ import numpy as np
 import pytest
 import tensorflow as tf
 
+from model import actions
+from model import actor as actor_model
 from model import critic
 from training import (
     duplicate,
     evaluate,
+    forecast,
     frozen_policy,
     match_trace,
     q_boost,
@@ -200,10 +203,14 @@ def test_all_seats_use_later_own_moves_once_even_when_pairs_come_first(
 
     def decode(raw):
         return dict(
-            features=None,
+            features={
+                "discard_action_all_shanten": tf.zeros((len(raw), 37), tf.int8),
+                "call_discard_shanten": tf.zeros((len(raw), 4, 37), tf.int8),
+            },
+            labels={"opponent_shanten": tf.ones((len(raw), 3), tf.int8)},
             head=None,
             legal=tf.ones([len(raw), 150], tf.bool),
-            chosen=None,
+            chosen=tf.zeros(len(raw), tf.int32),
             expert=tf.io.decode_raw(raw, tf.uint8)[:, 0],
         )
 
@@ -212,14 +219,16 @@ def test_all_seats_use_later_own_moves_once_even_when_pairs_come_first(
         path,
         group=distributed.LearnerGroup(),
         root=tmp_path,
-        predict=lambda **b: tf.cast(b["expert"], tf.float32),
+        predict=lambda **b: tf.repeat(
+            tf.cast(b["expert"][:, None], tf.float32), forecast.WIDTH, axis=1
+        ),
         sizes=np.array([2]),
     )
     rows = [r for unit in units for r in unit]
     assert len(units[0]) == 2
     assert [zlib.decompress(x)[0] for x, _ in rows] == list(range(1, 8))
     np.testing.assert_array_equal(
-        [g for _, g in rows], [-7, 0, -8, 0, 0, -2, 0]
+        [g[0] for _, g in rows], [-7, 0, -8, 0, 0, -2, 0]
     )
     with pytest.raises(ValueError):
         match_trace.split(b"QT2" + row[3:])
@@ -305,7 +314,178 @@ def test_sample_and_replay_exact_behavior_for_joint_moves():
         )
     raw = duplicate.recorded_policy(record, event, actor, (head, code, mask))
     p = match_trace.behavior([raw])[0]
-    np.testing.assert_allclose(p[[0, 114]], [0.2, 0.8])
+    np.testing.assert_allclose(p[[0, 114]], [1 / 3, 2 / 3])
     assert p.sum() == 1
     with pytest.raises(ValueError, match="Missing behavior"):
         duplicate.recorded_policy(record, event, actor, (head, code, mask))
+
+
+def test_q_greedy_uses_best_joint_move_without_call_mass(monkeypatch):
+    head = "response_policy_logits"
+    choices = [
+        (head, 0, "pass", {}),
+        (head, 1, "chi", {"discard_action": 0}),
+        (head, 2, "chi", {"discard_action": 1}),
+    ]
+    monkeypatch.setattr(actions, "policy_candidates", lambda request: choices)
+    values = {head: np.array([[0.1, 0.09, 0.08]])}
+    pick = actions.select_policy_action
+    assert pick({}, values, 0, q_greedy=True) == ("pass", {})
+    values[head][0, 2] = 0.11
+    assert pick({}, values, 0, q_greedy=True) == ("chi", {"discard_action": 1})
+    values[head][0, 2] = -1e9
+    with pytest.raises(ValueError, match="Missing legal Q"):
+        pick({}, values, 0, q_greedy=True)
+
+
+def test_q_projection_includes_trigger_kan_and_win_branches():
+    heads = actor_model.candidate_heads(
+        {"trigger_tile_id": tf.constant([5])}, tf.range(295)[None, :]
+    )
+    for name, expected in zip(
+        actions.TRAIN_POLICY_HEADS,
+        [
+            range(37),
+            range(37, 111),
+            [*range(111, 260), 266],
+            range(260, 295),
+            [111, 260],
+        ],
+        strict=True,
+    ):
+        np.testing.assert_array_equal(heads[name][0], expected)
+
+
+def test_stop_only_on_planned_complete_wall_and_strict_exclusion():
+    rule = dict(looks=[8, 16, 24, 32, 40], threshold=1)
+    assert not evaluate.excludes([1.0, 4.0], 1)
+    assert not evaluate.excludes([-3.0, 1.0], 1)
+    assert evaluate.excludes([-3.0, 0.9], 1)
+    assert evaluate.excludes([1.1, 4.0], 1)
+    rows = []
+    for i in range(40):
+        seat = i % 4
+        ranks = [1 + (j - seat) % 4 for j in range(4)]
+        rows.append(
+            dict(
+                format=evaluate.MATCH_FORMAT,
+                seed=i // 4,
+                new_seats=[seat],
+                ranks=ranks,
+                scores=[25000] * 4,
+                behavior=[dict.fromkeys(evaluate.BEHAVIOR_COUNTS, 1)] * 4,
+            )
+        )
+    assert "stopped_early" not in evaluate.summarize(rows[:7], stopping=rule)
+    result = evaluate.summarize(rows[:8], stopping=rule)
+    assert result["stopped_early"] and result["seed_groups"] == 2
+    assert not evaluate.summarize(rows, stopping=rule)["stopped_early"]
+
+
+def test_forecast_trace_stops_at_tenpai_but_settlement_continues():
+    # Seat 0, seat 1, seat 0 (ready), seat 0 (after tenpai).
+    chain = [(0, 0, 0), (1, 1, 1), (2, 0, 2), (3, 0, 3)]
+    gaps = np.repeat(
+        np.array([[1.0], [2.0], [3.0], [4.0]]), forecast.WIDTH, axis=1
+    )
+    result = np.zeros((4, forecast.PACKED))
+    stops = np.zeros((4, 4), bool)
+    stops[2, 0] = True
+    forecast.backward(chain, gaps, stops, result)
+    np.testing.assert_array_equal(result[:, 0], [-7, 0, -4, 0])
+    np.testing.assert_array_equal(
+        result[:, forecast.EVENT.start], [-7, 0, -4, 0]
+    )
+    np.testing.assert_array_equal(
+        result[:, forecast.ROUTE.start], [-3, 0, 0, 0]
+    )
+    np.testing.assert_array_equal(
+        result[:, forecast.REACH.start], [-3, 0, 0, 0]
+    )
+    np.testing.assert_array_equal(
+        result[:, forecast.YAKU.start], [-4, -2, -3, -4]
+    )
+    assert result[0, forecast.WIDTH] == -2
+    assert result[1, forecast.WIDTH + 96] == -3
+
+
+def test_outcome_controls_center_on_logged_policy_and_skip_missing_support():
+    p = tf.constant([[0.25, 0.75], [0.25, 0.75]])
+    out = dict(
+        selected=tf.constant([[0, 0], [0, 1], [1, 0], [1, 1]]),
+        boundary_probability=tf.one_hot([1, 2, 1, 2], 61),
+        survival_event_probability=tf.zeros((4, 60)),
+        route_affinity_logits=tf.zeros((4, 3)),
+        completion_available=tf.constant([[0.0, 1.0], [1.0, 0.0]] * 2),
+        candidate_completion=tf.ones((4, 260)) * 0.25,
+    )
+
+    def gap(action):
+        return forecast.action_gaps(
+            out, p, tf.constant([action, action]), tf.constant([True, False])
+        ).numpy()
+
+    a, b = gap(0), gap(1)
+    np.testing.assert_allclose(0.25 * a + 0.75 * b, 0, atol=1e-7)
+    np.testing.assert_array_equal(a[1], 0)
+    np.testing.assert_allclose(a[0, :2], [0.75, -0.75])
+    np.testing.assert_allclose(a[0, 63:65], [-0.75, 0.75])
+    np.testing.assert_allclose(a[0, 65:88], -0.75 * 0.25)
+
+
+def test_forecast_controls_preserve_zero_trace_and_correct_missing_witness():
+    from model import beliefs, losses
+
+    labels = {
+        "round_completion_yaku": tf.concat(
+            [
+                tf.zeros((1, 4, 2, 23), tf.int8),
+                -tf.ones((1, 4, 2, 23), tf.int8),
+            ],
+            0,
+        ),
+        "round_completion_score": tf.constant([[[0, 1]] * 4, [[-1, -1]] * 4]),
+    }
+    outputs = {
+        "round_completion_yaku_logits": tf.ones((2, 4, 2, 23)),
+        "round_completion_score_logits": tf.reshape(
+            tf.range(152, dtype=tf.float32), (2, 1, 2, 38)
+        )
+        * 0.1,
+    }
+    raw = beliefs.completion_loss_terms(labels, outputs)
+    trace = np.zeros((2, forecast.PACKED), np.float32)
+
+    def terms():
+        return forecast.completion_terms(
+            labels, outputs, tf.constant(trace), losses.mean_valid
+        )
+
+    for key, value in terms().items():
+        np.testing.assert_allclose(value, raw[key], rtol=1e-6)
+    # An unobserved witness contributes a signed control, never a made-up class.
+    trace[1, forecast.YAKU.start] = 0.25
+    trace[1, forecast.SCORE.start] = 0.5
+    trace[1, forecast.SCORE.start + 2] = -0.5
+    adjusted = terms()
+    np.testing.assert_allclose(
+        adjusted["completion_yaku_loss"],
+        raw["completion_yaku_loss"] - 0.25 / 184,
+        rtol=1e-6,
+    )
+    np.testing.assert_allclose(
+        adjusted["completion_score_loss"],
+        raw["completion_score_loss"] + 0.05,
+        rtol=1e-6,
+    )
+
+
+def test_route_forecast_uses_first_witness_in_either_mode():
+    yaku = np.full((4, 4, 2, 23), -1, np.int8)
+    yaku[0, 0, 1, 1] = 1
+    yaku[1, 0, 0, 21] = 1
+    yaku[2, 0, 1, 19] = 1
+    yaku[3, 1, 0, 1] = 1
+    np.testing.assert_array_equal(
+        forecast.route_target(tf.constant(yaku)), np.eye(4, 3)
+    )

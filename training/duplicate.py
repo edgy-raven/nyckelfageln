@@ -155,7 +155,11 @@ def collect(task):
         indices = np.array(
             [[0, hand, actor, index] for index, hand, actor, _ in rows]
         )
-        beliefs = training_targets.label_rollouts([log], indices, packed)
+        # Played routes use the first tenpai witness. Leave the historical
+        # search label unknown without running a search for every choice.
+        beliefs = training_targets.label_rollouts(
+            [log], indices, packed, root_affinity=-1
+        )
         boundaries = self_play.boundary_events(
             [log],
             indices,
@@ -266,7 +270,7 @@ def digest(path):
 def build(directory, output, workers, limit=None):
     manifest = evaluate.match_manifest(directory)
     games = evaluate.indexed_games(directory, manifest)
-    if len(games) != 10000:
+    if len(games) != 10000 and "stopping" not in manifest:
         raise ValueError("Expected 2500 duplicate groups")
     tasks = [(directory, games[i : i + 4]) for i in range(0, len(games), 4)]
     pairs = singles = 0

@@ -1,4 +1,4 @@
-"""Simulator inputs and fixed-policy game collection for benchmarks."""
+"""Fixed-policy south-game collection for on-policy training."""
 
 import json
 

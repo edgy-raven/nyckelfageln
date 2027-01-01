@@ -13,8 +13,8 @@ import tensorflow as tf
 from log_dataset import dataset_archive
 from model import export
 from training import (
+    MATCHES_PER_CYCLE,
     PASSES,
-    QUARTERS,
     auxiliary,
     distributed,
     focus_categories,
@@ -28,19 +28,22 @@ from training import (
     self_play,
 )
 
-LEARNING_RATE = 5e-6
+LEARNING_RATES = {"weighted": 5e-6, "unweighted": 1e-5}
 WARMUP_STEPS = 256
 
 
-def build_learner(initial, features):
+def build_learner(initial, features, weighted):
     network = export.load_network(initial, features, fixed_chunks=True)
-    teacher_net = export.load_network(initial, features, fixed_chunks=True)
-    teacher_net.trainable = False
+    teacher_net = None
+    if weighted:
+        teacher_net = export.load_network(initial, features, fixed_chunks=True)
+        teacher_net.trainable = False
     match_predict = q_boost.predictor(network)
     learner = imitation.ImitationTrainer(
         network=network,
         features=features,
-        learning_rate=LEARNING_RATE,
+        learning_rate=LEARNING_RATES["weighted" if weighted else "unweighted"],
+        weighted=weighted,
     )
     return learner, teacher_net, match_predict
 
@@ -53,9 +56,10 @@ def human_update(batch, predict):
     }
     # Only match rows train conditional Q. Human RMSE uses observed J.
     update["q_adjustment"] = tf.zeros_like(batch["chosen"], tf.float32)
-    update["frozen"] = predict(
-        batch["features"], batch["head"], batch["legal"], batch["chosen"]
-    )
+    if predict is not None:
+        update["frozen"] = predict(
+            batch["features"], batch["head"], batch["legal"], batch["chosen"]
+        )
     return update
 
 
@@ -100,7 +104,9 @@ def run(args, contexts):
     if not 0 < positions <= partition_size:
         raise ValueError("Invalid eligible position count")
     del inventory
-    passes = PASSES * QUARTERS
+    weighted = args.stage == "weighted"
+    intervals = MATCHES_PER_CYCLE if weighted else 1
+    passes = PASSES * intervals
     total = positions * PASSES
     devices = tf.config.list_physical_devices("GPU")
     if len(devices) > 1:
@@ -122,10 +128,10 @@ def run(args, contexts):
     with group.strategy.scope():
         features = self_play.initial_features(args.seed)
         learner, teacher_net, match_predict = build_learner(
-            args.initial, features
+            args.initial, features, weighted
         )
         network = learner.network
-        predict = q_boost.sampled_teacher(teacher_net)
+        predict = q_boost.sampled_teacher(teacher_net) if weighted else None
     if group.chief:
         recorded_data.save_weights(network, root / "initial.weights.h5")
         monitor.write_json(
@@ -135,13 +141,28 @@ def run(args, contexts):
                 "method": args.stage,
                 "passes": passes,
                 "policy_target": "recorded action",
-                "policy_weighting": ("exp(min(gap, 0) / 0.005 J), mean one"),
-                "frozen_imitation_gaps": True,
-                "policy_q_weight": imitation.POLICY_Q_WEIGHT,
+                "policy_weighting": (
+                    "exp(min(gap, 0) / 0.005 J), mean one"
+                    if weighted
+                    else "none"
+                ),
+                "frozen_imitation_gaps": weighted,
+                "policy_loss": (
+                    "recorded cross-entropy plus centered legal score MSE"
+                    if weighted
+                    else "recorded cross-entropy"
+                ),
+                "human_updates": "private actor and current beliefs",
                 "critic_target": "observed J with survival Q corrections",
+                "forecast_trace": (
+                    "Logged Expected SARSA(1) for terminal events, "
+                    "first-tenpai routes, reach, joint yaku and score"
+                ),
                 "boost_from_pass": 1,
                 "trace_lambda": 1.0,
-                "human_advantages": ("sampled frozen teacher"),
+                "human_advantages": (
+                    "sampled frozen teacher" if weighted else None
+                ),
                 "human_q_diagnostic": "observed J",
                 "diagnostics_interval": 32,
                 "diagnostics_scope": "exact global metrics on sampled updates",
@@ -166,14 +187,19 @@ def run(args, contexts):
                 ).hexdigest(),
                 "dataset_sha256": hashlib.sha256(summary).hexdigest(),
                 "cycle_exposures": positions,
-                "pass_exposures": positions / QUARTERS,
-                "matches_per_cycle": QUARTERS,
+                "pass_exposures": positions / intervals,
+                "matches_per_cycle": intervals,
                 "expected_exposures": total,
-                "learning_rates": {args.stage: LEARNING_RATE},
+                "learning_rates": {args.stage: LEARNING_RATES[args.stage]},
                 "warmup_steps": WARMUP_STEPS,
                 "loss_coefficients": {
                     "policy_ce": 1,
-                    "settlement_and_beliefs": auxiliary.BELIEF_WEIGHT,
+                    "match_settlement_and_beliefs": auxiliary.BELIEF_WEIGHT,
+                    "human_settlement_completion_and_route": 0,
+                    "human_current_beliefs": auxiliary.BELIEF_WEIGHT,
+                    "candidate_regression": (
+                        imitation.REGRESSION_WEIGHT if weighted else 0
+                    ),
                     "match_conditional_q_mse": auxiliary.Q_MSE_WEIGHT,
                     "human_conditional_q_mse": 0,
                     "paired_q_loss": imitation.PAIR_WEIGHT,
@@ -219,7 +245,7 @@ def run(args, contexts):
             "reporting_positions": exposures,
             "actor_exposures": trained - replayed,
             "replay_exposures": replayed,
-            "critic_exposures": trained - replayed + match_critic,
+            "critic_exposures": match_critic,
             "q_exposures": match_critic,
             "steps": steps,
             "match_steps": match_steps,
@@ -246,8 +272,8 @@ def run(args, contexts):
         report(args.stage, {})
     complete = True
     for current_pass in range(1, passes + 1):
-        quarter = (current_pass - 1) % QUARTERS
-        end = positions * current_pass // QUARTERS
+        stripe = (current_pass - 1) % intervals if weighted else None
+        end = positions * current_pass // intervals
         budget = end - exposures
         teacher = f"teacher-{current_pass}.weights.h5"
         if current_pass > 1 or not args.post_match:
@@ -303,7 +329,8 @@ def run(args, contexts):
             recorded_data.save_weights(network, root / teacher)
         throughput = reporting.Throughput()
         group.barrier()
-        q_boost.refresh(teacher_net, network)
+        if weighted:
+            q_boost.refresh(teacher_net, network)
         remaining = end - exposures
         if group.chief:
             monitor.write_json(
@@ -313,7 +340,7 @@ def run(args, contexts):
                     "pass_exposures": budget,
                     "human_exposures": remaining,
                     "critic": teacher,
-                    "frozen_imitation_gaps": True,
+                    "frozen_imitation_gaps": weighted,
                     "mode": "on_demand",
                     "archive": (
                         replay.stem
@@ -328,7 +355,7 @@ def run(args, contexts):
             batch_size=batch_size,
             seed=args.seed + current_pass - 1,
             exposure_budget=remaining,
-            quarter=quarter,
+            stripe=stripe,
         )
         contexts.callback(batches.close)
         group.barrier()
@@ -337,7 +364,8 @@ def run(args, contexts):
             input_seconds = time.monotonic() - batch_requested
             update = human_update(batch, predict)
             learner.optimizer.learning_rate.assign(
-                LEARNING_RATE * min((steps + 1) / WARMUP_STEPS, 1.0)
+                LEARNING_RATES[args.stage]
+                * min((steps + 1) / WARMUP_STEPS, 1.0)
             )
             timings = {} if group.chief else None
             metrics = group.update("imitation", update, root, timings=timings)
@@ -374,6 +402,8 @@ def run(args, contexts):
             if not await_replay(group, root, credit):
                 complete = False
                 break
+    if complete and not weighted:
+        complete = await_replay(group, root, root / f"replay-{PASSES}.gz")
     group.barrier()
     if complete:
         assert exposures == total
@@ -414,7 +444,9 @@ def main():
         help="Initial weights already include the parent match fit",
     )
     parser.add_argument("--seed", type=int, required=True)
-    parser.add_argument("--stage", choices=("weighted",), default="weighted")
+    parser.add_argument(
+        "--stage", choices=("unweighted", "weighted"), required=True
+    )
     parser.add_argument("--batch-size", type=int, required=True)
     parser.add_argument(
         "--eligible-positions",
@@ -422,8 +454,10 @@ def main():
         help="Eligible rows per full cycle, including match exposures",
     )
     args = parser.parse_args()
-    if args.queued_replay and args.post_match:
-        parser.error("--queued-replay requires --replay")
+    if args.queued_replay and (args.post_match or args.stage != "weighted"):
+        parser.error("--queued-replay requires --replay and weighted training")
+    if args.post_match and args.stage != "weighted":
+        parser.error("--post-match requires weighted imitation")
     with contextlib.ExitStack() as contexts:
         run(args, contexts)
 

@@ -2,7 +2,7 @@
 
 import numpy as np
 
-TEMPERATURE = 0.5
+TEMPERATURE = 1.0
 
 
 def choose(request, outputs, row, *, actions, seed):

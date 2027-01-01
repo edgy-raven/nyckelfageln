@@ -1,6 +1,6 @@
 # Event attention and joint moves
 
-The model has 22,599,537 trainable parameters including all prediction
+The model has 22,601,713 trainable parameters including all prediction
 heads. All training modes use the same architecture.
 
 ## Event memory
@@ -50,6 +50,15 @@ action. Settlement uses the live predictive candidate and the correction.
 Conditional Q uses the decision board and move adapter.
 
 ## Beliefs
+
+For imitation, one zero-initialized matrix adjusts current beliefs for
+the policy. A 128 by 17 tile projection adjusts shanten, wait count,
+conditional improving tiles, ordinary and red counts and ron eligibility.
+Route affinity stays fixed during imitation. Reapply
+wait calibration, concealed hand size and legality constraints. Accepted
+calls reuse the parent opponent estimates. The critic and all completion
+forecasts consume the original, unadjusted evidence. Loading an earlier
+checkpoint starts the projection at zero.
 
 Eight supervised groups predict opponent shanten, improving tiles conditional
 on shanten, expected concealed tile counts, completion yaku, own completion
@@ -110,12 +119,15 @@ Five heads cover discard, riichi/discard, response, kan and win/pass.
 
 The training and export paths project the board part of the final affine
 layer once per decision and the move part once per legal candidate. They
-add both projections and the bias before GELU. On loading an older
+add the projection and the bias before GELU. On loading an older
 checkpoint, multiply the 1472 × 512 output matrix by the final 512 × 1
 readout. Store the product divided by 100 and scale its contribution by
 100 to approximate the old effective AdamW step. The initial function is
 preserved up to rounding. Subsequent updates can differ. New checkpoints
 store only the direct scalar residual and the skip readout.
+During Q warm-up the model skips policy
+refinements, pooling, policy scores and summaries. Route and ron evidence
+and the shared decision move remain available to settlement and Q.
 
 Each call competes with its follow-up cut as a single move. Pass and open kan have no immediate
 follow-up discard state. Legal support and opening symmetry preserve branch

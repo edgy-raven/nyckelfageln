@@ -32,8 +32,9 @@ def run(args):
     raw = next(iter(tf.data.TFRecordDataset(args.panel).batch(16)))
     with group.strategy.scope():
         features = recorded_data.decode_records(raw)["features"]
+        frozen = args.mode == "weighted"
         learner, teacher, match_predict = recorded.build_learner(
-            args.initial, features
+            args.initial, features, frozen
         )
     group.bind_imitation(learner, args.batch_size, diagnostics_interval=32)
     output = pathlib.Path(args.output)
@@ -59,11 +60,22 @@ def run(args):
     print("Match fit", fit, flush=True)
     fitted_q = [w.numpy() for w in q_weights]
     assert any(not np.array_equal(a, b) for a, b in zip(initial_q, fitted_q))
-    initial_beliefs = net.beliefs.tenpai.kernel.numpy()
+    scoring = {id(w) for w in learner.human_variables}
+    protected = [(w, w.numpy()) for w in net.weights if id(w) not in scoring]
+    actor = net.actor.policy
+    probes = [
+        net.actor.current.tile,
+        actor.get_layer("final_scores").kernel,
+        actor.get_layer("policy_evidence").kernel,
+        actor.get_layer("actor_refinement").layers[-1].kernel,
+        actor.get_layer("actor_refinement_1").layers[-1].kernel,
+    ]
+    initial = [w.numpy() for w in probes]
     # The gate retains a small reference scan to check sampled labels.
     predict = q_boost.predictor(net, teacher)
-    q_boost.refresh(teacher, net)
-    sampled_teacher = q_boost.sampled_teacher(teacher)
+    if frozen:
+        q_boost.refresh(teacher, net)
+    sampled_teacher = q_boost.sampled_teacher(teacher) if frozen else None
     scan_start = time.monotonic()
     corrections = q_boost.scan(
         data=args.data,
@@ -71,7 +83,7 @@ def run(args):
         group=group,
         root=output,
         predict=predict,
-        weighted=True,
+        weighted=frozen,
         shard_limit=limit,
     )
     assert np.any(corrections.values)
@@ -101,10 +113,10 @@ def run(args):
             started = time.monotonic()
             batch = next(batches)
             update = recorded.human_update(batch, sampled_teacher)
-            if step in (0, args.warmup - 1):
+            if frozen and step in (0, args.warmup - 1):
                 count = int(batch["local_count"])
                 _, reference = corrections.lookup(batch["metadata"], count)
-                diff = update["frozen"].numpy()[:count] - reference[:count]
+                diff = update["frozen"].numpy()[:count, :2] - reference[:count]
                 assert np.isfinite(diff).all() and np.mean(abs(diff)) < 0.001
             sampled = time.monotonic()
             metrics = group.update("imitation", update, output)
@@ -126,11 +138,14 @@ def run(args):
         batch_memory = tf.config.experimental.get_memory_info("GPU:0")
     for w, value in zip(q_weights, fitted_q):
         np.testing.assert_array_equal(w.numpy(), value)
-    assert not np.array_equal(
-        initial_beliefs, net.beliefs.tenpai.kernel.numpy()
-    )
+    for w, value in protected:
+        np.testing.assert_array_equal(w.numpy(), value, err_msg=w.path)
+    for w, value in zip(probes, initial, strict=True):
+        assert not np.array_equal(w.numpy(), value), w.path
     result = dict(
         frozen_q_tensors=len(q_weights),
+        protected_tensors=len(protected),
+        scoring_tensors=len(scoring),
         mode=args.mode,
         seed=args.seed,
         warmup=args.warmup,
@@ -141,7 +156,7 @@ def run(args):
         samples=samples,
         match=fit,
         scan_seconds=scan_seconds,
-        frozen=True,
+        frozen=frozen,
         trace_eligible=corrections.size,
         trace_censored=corrections.censored,
         memory=batch_memory,
@@ -165,7 +180,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("data", "initial", "panel", "replay", "output"):
         parser.add_argument("--" + name, required=True)
-    parser.add_argument("--mode", choices=("weighted",), default="weighted")
+    parser.add_argument(
+        "--mode", choices=("unweighted", "weighted"), required=True
+    )
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--trace-shards", type=int, default=8)
     parser.add_argument("--batch-size", type=int, required=True)
